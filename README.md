@@ -1,3 +1,6 @@
+[![Downloads](https://img.shields.io/github/downloads/KimP0ssible-no/OpenCRT/total?label=downloads)](https://github.com/KimP0ssible-no/OpenCRT/releases)
+[![Stars](https://img.shields.io/github/stars/KimP0ssible-no/OpenCRT?style=flat)](https://github.com/KimP0ssible-no/OpenCRT/stargazers)
+
 # OpenCRT
 
 A tabbed terminal client for Windows, macOS and Linux, modelled on the look and

@@ -1434,8 +1434,10 @@ mod tests {
             let mut cut = vec![3, 0, 0, 0, 0, 0, 0, 3];
             cut.extend(b"hi\xe9");
             s.write_all(&cut).unwrap();
-            assert_eq!(read_n(&mut s, 10), update_request(true, (4, 2)));
-            assert_eq!(read_n(&mut s, 8), [4, 1, 0, 0, 0, 0, 0, b'q']);
+            // The next update request and the key may cross: the session sends whichever is ready first.
+            let (request, key) = (update_request(true, (4, 2)), [4, 1, 0, 0, 0, 0, 0, b'q']);
+            let both = read_n(&mut s, 18);
+            assert!(both == [&request[..], &key].concat() || both == [&key[..], &request[..]].concat(), "{both:?}");
             // Hang up.
         });
 

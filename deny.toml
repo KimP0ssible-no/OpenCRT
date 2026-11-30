@@ -21,6 +21,12 @@ ignore = [
     # chrono is unmaintained, with no maintained release. Slint and russh-sftp
     # need it too, so it stays in the build whatever OpenCRT itself uses.
     { id = "RUSTSEC-2026-0543", reason = "Slint and russh-sftp depend on chrono; no maintained release" },
+    # AVX-512 scalar multiplication bug in curve25519-dalek <= 5.0.0. OpenCRT
+    # itself is on 5.1.0; the RDP helper is pinned to 5.0.0-rc.1 by picky
+    # 7.0.0-rc.25 and sspi 0.21.3 (via ironrdp-connector 0.10.0). On 5.0.0-rc.1
+    # the AVX-512 backend is only enabled on nightly with
+    # --cfg curve25519_dalek_backend="unstable_avx512", which OpenCRT never sets.
+    { id = "RUSTSEC-2026-0620", reason = "RDP helper pinned to 5.0.0-rc.1 via ironrdp-connector/sspi/picky; AVX-512 backend not enabled" },
 ]
 
 [licenses]

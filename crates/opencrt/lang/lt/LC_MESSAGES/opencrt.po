@@ -3256,6 +3256,15 @@ msgstr "Siųsti per SCP..."
 msgid "Receive SCP..."
 msgstr "Gauti per SCP..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "Konvertuoti SecureCRT scenarijus..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "Konvertuoti SecureCRT scenarijus"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "Konvertuojamų SecureCRT scenarijų aplankas"
+
 msgid "Python scripts"
 msgstr "Python scenarijai"
 
@@ -3273,3 +3282,30 @@ msgstr "SCP: siunčiama..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: gaunama..."
+
+msgid "Files..."
+msgstr "Failai..."
+
+msgid "Folder..."
+msgstr "Aplankas..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Pasirinkite Python 3 (.py) SecureCRT scenarijus arba jų aplanką konvertavimui į Rhai (.rhai)."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Nerasta jokių Python (.py) scenarijų."
+
+msgid "Converted {}."
+msgstr "Konvertuota: {}."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "Konvertuota su {} TODO elementais; pataisykite juos prieš paleisdami."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "Konvertuota: {}, dalinai (TODO): {}, Python 2 atmesta: {}, klaidos: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " Konvertuoti prisijungimo scenarijai: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "Trūksta scenarijų konverterio ({}); jis turi būti įdiegtas šalia OpenCRT."

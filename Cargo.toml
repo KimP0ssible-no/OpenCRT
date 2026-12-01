@@ -1,9 +1,8 @@
 [workspace]
 resolver = "2"
 members = ["crates/opencrt", "crates/rdp-proto"]
-# The RDP helper is its own workspace: IronRDP and russh pin incompatible
-# versions of the same crypto crates, so they cannot share a lockfile.
-exclude = ["crates/opencrt-rdp", "crates/opencrt/vendor/alacritty_terminal", "crates/opencrt/vendor/vte"]
+# Helper binaries that carry their own lockfiles stay in separate workspaces.
+exclude = ["crates/opencrt-rdp", "crates/opencrt-convert", "crates/opencrt/vendor/alacritty_terminal", "crates/opencrt/vendor/vte"]
 
 [patch.crates-io]
 alacritty_terminal = { path = "crates/opencrt/vendor/alacritty_terminal" }

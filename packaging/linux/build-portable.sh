@@ -19,5 +19,6 @@ docker run --rm -v "$PWD":/src -w /src -v opencrt-linux-cargo:/cargo \
     # Skia: the newer GCC and the static FreeType (see skia-deps.sh).
     PATH=/opt/rh/gcc-toolset-12/root/usr/bin:$PATH LIBRARY_PATH=/opt/freetype/lib64 cargo build --release
     cargo build --release --manifest-path crates/opencrt-rdp/Cargo.toml
+    cargo build --release --manifest-path crates/opencrt-convert/Cargo.toml
     chown -R "$HOST_IDS" target/portable
 '

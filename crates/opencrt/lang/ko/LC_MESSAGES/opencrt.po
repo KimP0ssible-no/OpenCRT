@@ -3254,6 +3254,15 @@ msgstr "SCP로 보내기..."
 msgid "Receive SCP..."
 msgstr "SCP로 받기..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "SecureCRT 스크립트 변환..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "SecureCRT 스크립트 변환"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "변환할 SecureCRT 스크립트 폴더"
+
 msgid "Python scripts"
 msgstr "Python 스크립트"
 
@@ -3271,3 +3280,30 @@ msgstr "SCP: 보내는 중..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: 받는 중..."
+
+msgid "Files..."
+msgstr "파일..."
+
+msgid "Folder..."
+msgstr "폴더..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Rhai(.rhai)로 변환할 Python 3(.py) SecureCRT 스크립트 또는 폴더를 선택하세요."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Python(.py) 스크립트를 찾을 수 없습니다."
+
+msgid "Converted {}."
+msgstr "{} 변환 완료."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "TODO 항목 {}개와 함께 변환되었습니다. 실행 전에 수정하세요."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "변환됨: {}, 부분 변환(TODO): {}, Python 2 거부: {}, 오류: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " 변환된 로그온 스크립트: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "스크립트 변환기({})가 없습니다. OpenCRT 옆에 설치되어 있어야 합니다."

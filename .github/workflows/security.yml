@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        manifest: [Cargo.toml, crates/opencrt-rdp/Cargo.toml]
+        manifest: [Cargo.toml, crates/opencrt-rdp/Cargo.toml, crates/opencrt-convert/Cargo.toml]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

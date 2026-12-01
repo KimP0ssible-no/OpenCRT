@@ -25,6 +25,17 @@ updates:
       - dependency-name: "ironrdp*"
       - dependency-name: "*"
         update-types: [version-update:semver-major]
+  - package-ecosystem: cargo
+    directory: /crates/opencrt-convert
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        update-types: [minor, patch]
+    ignore:
+      - dependency-name: "ruff_*"
+      - dependency-name: "*"
+        update-types: [version-update:semver-major]
   - package-ecosystem: github-actions
     directory: /
     schedule:

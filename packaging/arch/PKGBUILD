@@ -16,14 +16,14 @@ package() {
     root="${OPENCRT_ROOT:?set OPENCRT_ROOT to the repository}"
     bins="${BIN_DIR:-$root/target/portable/release}"
     notices="${NOTICES_DIR:-$root/target}"
-    for bin in opencrt opencrt-rdp ocrt; do
+    for bin in opencrt opencrt-rdp opencrt-convert ocrt; do
         install -Dm755 "$bins/$bin" "$pkgdir/usr/bin/$bin"
     done
     install -Dm644 "$root/packaging/linux/opencrt.desktop" "$pkgdir/usr/share/applications/opencrt.desktop"
     install -Dm644 "$root/packaging/icons/opencrt-256.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/opencrt.png"
     install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/opencrt/LICENSE"
     for doc in "$root/NOTICE" "$root/SLINT-LICENSE.md" "$root/crates/opencrt/ui/fonts/OFL.txt" \
-        "$notices/THIRD-PARTY-NOTICES.html" "$notices/THIRD-PARTY-NOTICES-RDP.html"; do
+        "$notices/THIRD-PARTY-NOTICES.html" "$notices/THIRD-PARTY-NOTICES-RDP.html" "$notices/THIRD-PARTY-NOTICES-CONVERT.html"; do
         install -Dm644 "$doc" "$pkgdir/usr/share/doc/opencrt/$(basename "$doc")"
     done
 }

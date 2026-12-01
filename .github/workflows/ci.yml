@@ -103,6 +103,7 @@ jobs:
           workspaces: |
             . -> target
             crates/opencrt-rdp -> target
+            crates/opencrt-convert -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux fontconfig headers and fonts for the renderer tests
         if: runner.os == 'Linux'
@@ -132,11 +133,13 @@ jobs:
           fi
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
-      # The RDP helper is its own workspace (see Cargo.toml).
+      # The RDP and script-converter helpers are their own workspaces (see Cargo.toml).
       - run: cargo clippy --manifest-path crates/opencrt-rdp/Cargo.toml --target-dir target --all-targets -- -D warnings
       - run: cargo test --manifest-path crates/opencrt-rdp/Cargo.toml --target-dir target
+      - run: cargo clippy --manifest-path crates/opencrt-convert/Cargo.toml --target-dir target --all-targets -- -D warnings
+      - run: cargo test --manifest-path crates/opencrt-convert/Cargo.toml --target-dir target
 
-  # deny.toml for both workspaces. Licences, bans and sources fail any run;
+  # deny.toml for all workspaces. Licences, bans and sources fail any run;
   # a new advisory only reports on a pull request or main (it is rarely the
   # change's doing) but fails a release tag. security.yml checks daily.
   deny:
@@ -145,7 +148,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        manifest: [Cargo.toml, crates/opencrt-rdp/Cargo.toml]
+        manifest: [Cargo.toml, crates/opencrt-rdp/Cargo.toml, crates/opencrt-convert/Cargo.toml]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -231,6 +234,7 @@ jobs:
           workspaces: |
             . -> target
             crates/opencrt-rdp -> target
+            crates/opencrt-convert -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Skia (the interface renderer) needs a newer FreeType and C++ runtime
       # than AlmaLinux 8 has: a static FreeType and gcc-toolset-12.
@@ -238,11 +242,12 @@ jobs:
         run: sh packaging/linux/skia-deps.sh
       - run: PATH=/opt/rh/gcc-toolset-12/root/usr/bin:$PATH LIBRARY_PATH=/opt/freetype/lib64 cargo build --release
       - run: cargo build --release --manifest-path crates/opencrt-rdp/Cargo.toml --target-dir target
+      - run: cargo build --release --manifest-path crates/opencrt-convert/Cargo.toml --target-dir target
       # opencrt also links fontconfig and the C++ runtime (for Skia), both as
-      # AlmaLinux 8 has them; the other two programs need glibc alone.
+      # AlmaLinux 8 has them; the other programs need glibc alone.
       - name: Only glibc 2.28, and for opencrt fontconfig and libstdc++ of GCC 8
         run: |
-          for b in opencrt opencrt-rdp ocrt; do
+          for b in opencrt opencrt-rdp opencrt-convert ocrt; do
             needs=$(objdump -T target/release/$b | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
             cxx=$(objdump -T target/release/$b | grep -o 'GLIBCXX_[0-9.]*' | sort -uV | tail -1)
             libs=$(objdump -p target/release/$b | awk '/NEEDED/{print $2}' | tr '\n' ' ')
@@ -260,6 +265,7 @@ jobs:
           cargo install cargo-about --locked --features cli
           cargo about generate about.hbs -o target/THIRD-PARTY-NOTICES.html
           cargo about generate -c about.toml --manifest-path crates/opencrt-rdp/Cargo.toml about.hbs -o target/THIRD-PARTY-NOTICES-RDP.html
+          cargo about generate -c about.toml --manifest-path crates/opencrt-convert/Cargo.toml about.hbs -o target/THIRD-PARTY-NOTICES-CONVERT.html
       - name: Debian and RPM packages
         run: |
           cargo install cargo-deb cargo-generate-rpm --locked
@@ -282,9 +288,11 @@ jobs:
           path: |
             target/release/opencrt
             target/release/opencrt-rdp
+            target/release/opencrt-convert
             target/release/ocrt
             target/THIRD-PARTY-NOTICES.html
             target/THIRD-PARTY-NOTICES-RDP.html
+            target/THIRD-PARTY-NOTICES-CONVERT.html
 
   arch-package:
     needs: linux-packages
@@ -342,7 +350,7 @@ jobs:
           flatpak install --user -y --noninteractive target/flatpak-bundle/*.flatpak
           flatpak run --command=sh org.opencrt.OpenCRT -c '
             set -e
-            if ldd /app/bin/opencrt /app/bin/opencrt-rdp /app/bin/ocrt | grep "not found"; then exit 1; fi
+            if ldd /app/bin/opencrt /app/bin/opencrt-rdp /app/bin/opencrt-convert /app/bin/ocrt | grep "not found"; then exit 1; fi
             git --version && python3 --version && command -v flatpak-spawn'
           flatpak info --show-permissions org.opencrt.OpenCRT
       - uses: actions/upload-artifact@v7
@@ -439,6 +447,7 @@ jobs:
           workspaces: |
             . -> target
             crates/opencrt-rdp -> target
+            crates/opencrt-convert -> target
           # The two Windows builds run as the same job: one cache each.
           key: ${{ matrix.target }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -446,19 +455,22 @@ jobs:
         run: cargo build --release ${TARGET:+--target $TARGET}
       - shell: bash
         run: cargo build --release --manifest-path crates/opencrt-rdp/Cargo.toml --target-dir target ${TARGET:+--target $TARGET}
+      - shell: bash
+        run: cargo build --release --manifest-path crates/opencrt-convert/Cargo.toml --target-dir target ${TARGET:+--target $TARGET}
       - name: Third-party licence notices
         shell: bash
         run: |
           cargo install cargo-about --locked --features cli
           cargo about generate about.hbs -o target/THIRD-PARTY-NOTICES.html
           cargo about generate -c about.toml --manifest-path crates/opencrt-rdp/Cargo.toml about.hbs -o target/THIRD-PARTY-NOTICES-RDP.html
+          cargo about generate -c about.toml --manifest-path crates/opencrt-convert/Cargo.toml about.hbs -o target/THIRD-PARTY-NOTICES-CONVERT.html
       - name: Windows needs only system DLLs (C runtime linked in, see .cargo/config.toml)
         if: runner.os == 'Windows'
         shell: bash
         run: |
           # LLVM's objdump reads ARM64 programs too; GNU's may not.
           od=$(command -v llvm-objdump || command -v objdump) || { echo "::warning::no objdump on this runner; DLL check skipped"; exit 0; }
-          for b in opencrt opencrt-rdp ocrt; do
+          for b in opencrt opencrt-rdp opencrt-convert ocrt; do
             deps=$("$od" -p "${BIN//\\//}/$b.exe" | awk '/DLL Name/{print $3}' | tr 'A-Z' 'a-z' | sort -u | tr '\n' ' ')
             echo "$b.exe: $deps"
             echo "$deps" | grep -q kernel32
@@ -471,7 +483,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           $v = (Select-String -Path crates\opencrt\Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
-          foreach ($b in 'opencrt', 'opencrt-rdp', 'ocrt') {
+          foreach ($b in 'opencrt', 'opencrt-rdp', 'opencrt-convert', 'ocrt') {
             $info = (Get-Item "$env:BIN\$b.exe").VersionInfo
             "$b.exe: $($info.ProductName) $($info.ProductVersion)"
             if ($info.ProductName -ne 'OpenCRT' -or $info.ProductVersion -ne $v) { throw "$b.exe has the wrong version information" }
@@ -487,7 +499,7 @@ jobs:
       - name: Sign the Windows executables
         if: env.SIGN == 'true'
         run: |
-          signtool sign /sha1 $env:CERTUM_CERT_THUMBPRINT /fd SHA256 /tr http://time.certum.pl /td SHA256 $env:BIN\opencrt.exe $env:BIN\opencrt-rdp.exe $env:BIN\ocrt.exe
+          signtool sign /sha1 $env:CERTUM_CERT_THUMBPRINT /fd SHA256 /tr http://time.certum.pl /td SHA256 $env:BIN\opencrt.exe $env:BIN\opencrt-rdp.exe $env:BIN\opencrt-convert.exe $env:BIN\ocrt.exe
           if ($LASTEXITCODE) { throw 'signtool failed' }
       # Inno Setup signs the setup and the uninstaller it carries.
       - name: Windows installer
@@ -517,13 +529,13 @@ jobs:
           $v = (Select-String -Path crates\opencrt\Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
           $dir = 'target\portable\OpenCRT'
           New-Item -ItemType Directory -Force $dir | Out-Null
-          Copy-Item $env:BIN\opencrt.exe, $env:BIN\opencrt-rdp.exe, $env:BIN\ocrt.exe, packaging\windows\portable.txt, SLINT-LICENSE.md, crates\opencrt\ui\fonts\OFL.txt, target\THIRD-PARTY-NOTICES.html, target\THIRD-PARTY-NOTICES-RDP.html $dir
+          Copy-Item $env:BIN\opencrt.exe, $env:BIN\opencrt-rdp.exe, $env:BIN\opencrt-convert.exe, $env:BIN\ocrt.exe, packaging\windows\portable.txt, SLINT-LICENSE.md, crates\opencrt\ui\fonts\OFL.txt, target\THIRD-PARTY-NOTICES.html, target\THIRD-PARTY-NOTICES-RDP.html, target\THIRD-PARTY-NOTICES-CONVERT.html $dir
           Copy-Item LICENSE "$dir\LICENSE.txt"
           Copy-Item NOTICE "$dir\NOTICE.txt"
           $zip = "target\portable\opencrt-$v-${{ matrix.arch }}-portable.zip"
           Compress-Archive -Path $dir -DestinationPath $zip -Force
           Expand-Archive $zip target\portable\check
-          foreach ($f in 'opencrt.exe', 'opencrt-rdp.exe', 'ocrt.exe', 'portable.txt', 'LICENSE.txt') {
+          foreach ($f in 'opencrt.exe', 'opencrt-rdp.exe', 'opencrt-convert.exe', 'ocrt.exe', 'portable.txt', 'LICENSE.txt') {
             if (-not (Test-Path "target\portable\check\OpenCRT\$f")) { throw "the portable zip lacks $f" }
           }
       - name: Sign the MSI, check every signature
@@ -531,7 +543,7 @@ jobs:
         run: |
           signtool sign /sha1 $env:CERTUM_CERT_THUMBPRINT /fd SHA256 /tr http://time.certum.pl /td SHA256 (Get-Item target\wix\*.msi).FullName
           if ($LASTEXITCODE) { throw 'signtool failed' }
-          signtool verify /pa $env:BIN\opencrt.exe $env:BIN\opencrt-rdp.exe $env:BIN\ocrt.exe (Get-Item packaging\windows\Output\*.exe).FullName (Get-Item target\wix\*.msi).FullName
+          signtool verify /pa $env:BIN\opencrt.exe $env:BIN\opencrt-rdp.exe $env:BIN\opencrt-convert.exe $env:BIN\ocrt.exe (Get-Item packaging\windows\Output\*.exe).FullName (Get-Item target\wix\*.msi).FullName
           if ($LASTEXITCODE) { throw 'a Windows file is not signed' }
       # Logged out before anything built here runs.
       - name: Certum SimplySign logout
@@ -580,11 +592,12 @@ jobs:
           rustup target add x86_64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
           cargo build --release --manifest-path crates/opencrt-rdp/Cargo.toml --target-dir target --target x86_64-apple-darwin
+          cargo build --release --manifest-path crates/opencrt-convert/Cargo.toml --target-dir target --target x86_64-apple-darwin
           cargo install cargo-bundle --locked
           cargo bundle --release -p opencrt --bin opencrt
           bundle=target/release/bundle/osx/OpenCRT.app
           app=$bundle/Contents/MacOS
-          for b in opencrt opencrt-rdp ocrt; do
+          for b in opencrt opencrt-rdp opencrt-convert ocrt; do
             lipo -create target/release/$b target/x86_64-apple-darwin/release/$b -output $app/$b
             lipo $app/$b -verify_arch arm64 x86_64
           done
@@ -596,7 +609,7 @@ jobs:
           test -f $bundle/Contents/Resources/LICENSE
           # Ad hoc: not notarised, but one sealed bundle that macOS's privacy
           # settings (Local Network) know as org.opencrt.OpenCRT.
-          codesign --force --sign - $app/opencrt-rdp $app/ocrt
+          codesign --force --sign - $app/opencrt-rdp $app/opencrt-convert $app/ocrt
           codesign --force --sign - $bundle
           codesign --verify --strict --deep $bundle
           # The disk image: the app and a link to drag it onto.
@@ -641,7 +654,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "setup exited with $($p.ExitCode)" }
           $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{6F1D4C2E-8E0B-4E6B-9C5A-0C4C3D7A1E21}_is1'
           $dir = (Get-ItemProperty $key).InstallLocation
-          foreach ($b in 'opencrt', 'opencrt-rdp', 'ocrt') {
+          foreach ($b in 'opencrt', 'opencrt-rdp', 'opencrt-convert', 'ocrt') {
             $bytes = [IO.File]::ReadAllBytes("$dir\$b.exe")
             $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
             "$b.exe: machine 0x$($machine.ToString('X4'))"

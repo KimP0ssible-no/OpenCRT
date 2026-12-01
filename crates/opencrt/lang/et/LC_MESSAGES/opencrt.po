@@ -3255,6 +3255,15 @@ msgstr "Saada SCP-ga..."
 msgid "Receive SCP..."
 msgstr "Võta vastu SCP-ga..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "Teisenda SecureCRT skriptid..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "Teisenda SecureCRT skriptid"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "Teisendatavate SecureCRT skriptide kaust"
+
 msgid "Python scripts"
 msgstr "Pythoni skriptid"
 
@@ -3272,3 +3281,30 @@ msgstr "SCP: saatmine..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: vastuvõtmine..."
+
+msgid "Files..."
+msgstr "Failid..."
+
+msgid "Folder..."
+msgstr "Kaust..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Valige Python 3 (.py) SecureCRT skriptid või skriptide kaust, et teisendada need Rhai (.rhai) vormingusse."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Ühtegi Pythoni (.py) skripti ei leitud."
+
+msgid "Converted {}."
+msgstr "Teisendatud: {}."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "Teisendatud {} TODO märkega; parandage need enne käivitamist."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "Teisendatud: {}, osaliselt (TODO): {}, Python 2 tagasi lükatud: {}, vead: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " Teisendatud sisselogimisskripte: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "Skriptiteisendaja ({}) puudub; see peab olema paigaldatud OpenCRT kõrvale."

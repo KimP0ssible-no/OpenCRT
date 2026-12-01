@@ -3255,6 +3255,15 @@ msgstr "Lähetä SCP:llä..."
 msgid "Receive SCP..."
 msgstr "Vastaanota SCP:llä..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "Muunna SecureCRT-skriptit..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "Muunna SecureCRT-skriptit"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "Muunnettavien SecureCRT-skriptien kansio"
+
 msgid "Python scripts"
 msgstr "Python-skriptit"
 
@@ -3272,3 +3281,30 @@ msgstr "SCP: lähetetään..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: vastaanotetaan..."
+
+msgid "Files..."
+msgstr "Tiedostot..."
+
+msgid "Folder..."
+msgstr "Kansio..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Valitse Python 3 (.py) SecureCRT-skriptit tai skriptikansio muunnettavaksi Rhai-muotoon (.rhai)."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Python (.py) -skriptejä ei löytynyt."
+
+msgid "Converted {}."
+msgstr "Muunnettu {}."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "Muunnettu, {} TODO-kohtaa; korjaa ne ennen suorittamista."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "Muunnettu: {}, osittain (TODO): {}, Python 2 hylätty: {}, virheet: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " Muunnetut kirjautumisskriptit: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "Skriptimuunnin ({}) puuttuu; sen on oltava asennettuna OpenCRT:n viereen."

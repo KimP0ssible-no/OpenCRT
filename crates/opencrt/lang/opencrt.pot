@@ -4364,4 +4364,51 @@ msgstr ""
 
 #: crates/opencrt/src/app.rs:7369
 msgid "SCP: receiving..."
+
+#: crates/opencrt/ui/main.slint:5882
+msgid "Convert SecureCRT Scripts..."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:5675
+msgid "Convert SecureCRT Scripts"
+msgstr ""
+
+#: crates/opencrt/src/app.rs:5682
+msgid "Convert SecureCRT Scripts Folder"
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7222
+msgid "Files..."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7222
+msgid "Folder..."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7225
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7243
+msgid "No Python (.py) scripts were found."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7254
+msgid "Converted {}."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7256
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:9150
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:6930
+msgid " Converted logon scripts: {}."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:9122
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
 msgstr ""

@@ -3256,6 +3256,15 @@ msgstr "Odeslat přes SCP..."
 msgid "Receive SCP..."
 msgstr "Přijmout přes SCP..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "Převést skripty SecureCRT..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "Převést skripty SecureCRT"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "Složka skriptů SecureCRT k převodu"
+
 msgid "Python scripts"
 msgstr "Skripty Python"
 
@@ -3273,3 +3282,30 @@ msgstr "SCP: odesílání..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: přijímání..."
+
+msgid "Files..."
+msgstr "Soubory..."
+
+msgid "Folder..."
+msgstr "Složka..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Vyberte skripty SecureCRT v Pythonu 3 (.py) nebo složku skriptů k převodu do Rhai (.rhai)."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Nebyly nalezeny žádné skripty Python (.py)."
+
+msgid "Converted {}."
+msgstr "Převedeno {}."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "Převedeno s {} položkami TODO; před spuštěním je opravte."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "Převedeno: {}, částečně (TODO): {}, odmítnuto Python 2: {}, chyby: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " Převedené přihlašovací skripty: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "Převodník skriptů ({}) chybí; musí být nainstalován vedle OpenCRT."

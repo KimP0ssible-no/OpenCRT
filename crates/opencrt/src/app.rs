@@ -2727,6 +2727,7 @@ impl App {
             "zmodem-upload" => self.zmodem_upload(),
             "run-script" => self.run_script_file(),
             "script-editor" => self.script_editor("show", ui),
+            "convert-scripts" => self.ask_convert_scripts(ui),
             "font-larger" => self.zoom(1.0),
             "font-smaller" => self.zoom(-1.0),
             "record-script" => self.toggle_recording(),
@@ -5973,6 +5974,25 @@ impl App {
                 }
                 return;
             }
+            Some(ScriptAnswer::ConvertScripts) => {
+                ui.set_dialog(DIALOG_NONE);
+                if choice == 0 {
+                    if let Some(paths) = scripts_dialog()
+                        .set_title(tr!("Convert SecureCRT Scripts"))
+                        .add_filter(tr!("Python scripts"), &["py"])
+                        .pick_files()
+                    {
+                        self.convert_scripts(&paths, ui);
+                    }
+                } else if choice == 1
+                    && let Some(folder) = scripts_dialog().set_title(tr!("Convert SecureCRT Scripts Folder")).pick_folder()
+                {
+                    self.convert_scripts(&[folder], ui);
+                } else {
+                    ui.invoke_focus_terminal();
+                }
+                return;
+            }
             Some(ScriptAnswer::AgentPassphrase(path)) => {
                 if ok {
                     self.agent_load(&path, Some(&value));
@@ -7174,10 +7194,11 @@ impl App {
         let Some(picked) = dialog.pick_folder() else {
             return;
         };
-        let (root, found, not_imported, passwords) = match sessions::scan_securecrt(&picked) {
+        let (root, mut found, not_imported, passwords) = match sessions::scan_securecrt(&picked) {
             Ok(scan) => scan,
             Err(e) => return self.notify(e),
         };
+        let converted_scripts = convert_imported_logon_scripts(&mut found.sessions);
         let (added, skipped) = sessions::merge(&mut self.store, found);
         self.expanded.insert("SecureCRT".into());
         self.save_store();
@@ -7208,6 +7229,9 @@ impl App {
             self.renderer.set_keywords(&self.options.keywords);
             self.shown_bar = None;
             self.save_options();
+        }
+        if converted_scripts > 0 {
+            extras += &tr!(" Converted logon scripts: {}.", converted_scripts);
         }
         self.notify(tr!("Imported {} sessions from {}{}{}.{}", added, root.display(), existed, other, extras));
         // Saved passwords of sessions that have no credential yet: ask for SecureCRT's passphrase.
@@ -7498,6 +7522,62 @@ impl App {
         ui.set_se_title(format!("Script Editor - {name}").into());
         ui.set_se_message(message.into());
         ui.set_dialog(DIALOG_SCRIPT_EDITOR);
+    }
+
+    /// Script > Convert SecureCRT Scripts: choose Python 3 files or a folder.
+    fn ask_convert_scripts(&mut self, ui: &MainWindow) {
+        let buttons = vec![tr!("Files..."), tr!("Folder..."), tr!("Cancel")];
+        ui.set_script_buttons(ModelRc::new(VecModel::from(buttons.into_iter().map(SharedString::from).collect::<Vec<_>>())));
+        ui.set_script_title(tr!("Convert SecureCRT Scripts").into());
+        ui.set_script_text(tr!("Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai).").into());
+        ui.set_script_input(false);
+        ui.set_script_secret(false);
+        ui.set_script_value(SharedString::new());
+        self.script_dialog = Some(ScriptAnswer::ConvertScripts);
+        ui.set_dialog(DIALOG_SCRIPT);
+    }
+
+    /// Run `opencrt-convert --json` on `paths`, opening single-file results in
+    /// the Script Editor and showing a summary report for multi-file runs.
+    fn convert_scripts(&mut self, paths: &[PathBuf], ui: &MainWindow) {
+        let report = match run_converter(paths, None) {
+            Ok(report) => report,
+            Err(e) => {
+                return show_script_dialog(ui, &tr!("Convert SecureCRT Scripts"), &e, None, false);
+            }
+        };
+        if report.files.is_empty() {
+            return show_script_dialog(ui, &tr!("Convert SecureCRT Scripts"), &tr!("No Python (.py) scripts were found."), None, false);
+        }
+        if report.files.len() == 1 {
+            let file = &report.files[0];
+            if let Some(out) = &file.output {
+                let out_path = PathBuf::from(out);
+                match read_script(&out_path) {
+                    Ok(source) => {
+                        ui.set_se_text(source.into());
+                        self.script_file = Some(out_path.clone());
+                        let name = file_name(&out_path);
+                        let msg = if file.todos.is_empty() {
+                            tr!("Converted {}.", out_path.display())
+                        } else {
+                            tr!("Converted with {} TODO item(s); fix them before running.", file.todos.len())
+                        };
+                        ui.set_se_title(format!("Script Editor - {name}").into());
+                        ui.set_se_message(msg.into());
+                        ui.set_dialog(DIALOG_SCRIPT_EDITOR);
+                        return;
+                    }
+                    Err(e) => {
+                        return show_script_dialog(ui, &tr!("Convert SecureCRT Scripts"), &tr!("Cannot open {}: {}", out_path.display(), e), None, false);
+                    }
+                }
+            }
+            let err = file.error.as_deref().unwrap_or("Conversion failed.");
+            return show_script_dialog(ui, &tr!("Convert SecureCRT Scripts"), err, None, false);
+        }
+        let summary = format_convert_report(&report);
+        show_script_dialog(ui, &tr!("Convert SecureCRT Scripts"), &summary, None, false);
     }
 
     /// Script > Start Recording / Stop Recording: the stopped recording is
@@ -8649,6 +8729,8 @@ enum ScriptAnswer {
     AgentPassphrase(String),
     /// The passphrase of a key being converted to OpenSSH format.
     ConvertPassphrase(PathBuf),
+    /// Script > Convert SecureCRT Scripts: 0 = files, 1 = folder.
+    ConvertScripts,
     /// A password for locking or unlocking tabs.
     Lock(Vec<u64>, LockStep),
 }
@@ -9354,6 +9436,145 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// JSON report printed by `opencrt-convert --json`.
+#[derive(serde::Deserialize)]
+struct ConvertTodo {
+    line: usize,
+    message: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ConvertFileReport {
+    input: String,
+    output: Option<String>,
+    status: String,
+    #[serde(default)]
+    todos: Vec<ConvertTodo>,
+    error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ConvertReport {
+    converted: usize,
+    partial: usize,
+    python2: usize,
+    errors: usize,
+    files: Vec<ConvertFileReport>,
+}
+
+/// Locate the `opencrt-convert` binary next to OpenCRT itself.
+fn convert_helper_path() -> Result<PathBuf, String> {
+    let name = if cfg!(windows) { "opencrt-convert.exe" } else { "opencrt-convert" };
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let path = exe.parent().map(|d| d.join(name)).unwrap_or_else(|| PathBuf::from(name));
+    if !path.is_file() {
+        return Err(tr!("The script converter ({}) is missing; it must be installed next to OpenCRT.", path.display()));
+    }
+    Ok(path)
+}
+
+/// Invoke `opencrt-convert --json` on `paths` (optionally writing into `out_dir`).
+fn run_converter(paths: &[PathBuf], out_dir: Option<&std::path::Path>) -> Result<ConvertReport, String> {
+    let helper = convert_helper_path()?;
+    let mut cmd = std::process::Command::new(&helper);
+    cmd.arg("--json");
+    if let Some(dir) = out_dir {
+        cmd.arg("-o").arg(dir);
+    }
+    for p in paths {
+        cmd.arg(p);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| tr!("Cannot run {}: {}", helper.display(), e))?;
+    if out.stdout.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() { tr!("Cannot run {}: {}", helper.display(), out.status) } else { stderr });
+    }
+    serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid converter output: {e}"))
+}
+
+/// Format a multi-file conversion report for the script dialog.
+fn format_convert_report(report: &ConvertReport) -> String {
+    let mut lines = vec![tr!("Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}.", report.converted, report.partial, report.python2, report.errors)];
+    let mut shown = 0usize;
+    let mut omitted = 0usize;
+    for f in &report.files {
+        if f.status == "converted" {
+            continue;
+        }
+        if shown >= 15 {
+            omitted += 1;
+            continue;
+        }
+        shown += 1;
+        let name = std::path::Path::new(&f.input)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| f.input.clone());
+        match f.status.as_str() {
+            "partial" => {
+                let first = f.todos.first().map(|t| format!(" (line {}: {})", t.line, t.message)).unwrap_or_default();
+                lines.push(format!("• {name}: {} TODO{first}", f.todos.len()));
+            }
+            "python2" => {
+                lines.push(format!("• {name}: {}", f.error.as_deref().unwrap_or("Python 2")));
+            }
+            _ => {
+                lines.push(format!("• {name}: {}", f.error.as_deref().unwrap_or("error")));
+            }
+        }
+    }
+    if omitted > 0 {
+        lines.push(format!("… and {omitted} more."));
+    }
+    lines.join("\n")
+}
+
+/// Convert any existing `.py` logon scripts referenced by imported SecureCRT
+/// sessions into OpenCRT's scripts folder and update the sessions to point at
+/// the generated `.rhai` files.
+fn convert_imported_logon_scripts(sessions: &mut [Session]) -> usize {
+    let mut unique: Vec<PathBuf> = Vec::new();
+    for s in sessions.iter() {
+        let p = PathBuf::from(&s.logon_script);
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("py"))
+            && p.is_file()
+            && !unique.contains(&p)
+        {
+            unique.push(p);
+        }
+    }
+    if unique.is_empty() {
+        return 0;
+    }
+    let out_dir = config::scripts_dir().filter(|d| std::fs::create_dir_all(d).is_ok());
+    let Ok(report) = run_converter(&unique, out_dir.as_deref()) else {
+        return 0;
+    };
+    let mut mapped: std::collections::HashMap<PathBuf, PathBuf> = std::collections::HashMap::new();
+    for f in report.files {
+        if let Some(out) = f.output {
+            mapped.insert(PathBuf::from(f.input), PathBuf::from(out));
+        }
+    }
+    let mut converted = 0usize;
+    for s in sessions.iter_mut() {
+        let src = PathBuf::from(&s.logon_script);
+        if let Some(dst) = mapped.get(&src) {
+            s.logon_script = out_dir
+                .as_deref()
+                .and_then(|dir| config::in_folder(dst, dir))
+                .unwrap_or_else(|| dst.display().to_string());
+            converted += 1;
+        }
+    }
+    converted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9917,5 +10138,26 @@ mod tests {
         let serial = |port: &str| Target { protocol: Protocol::Serial, serial_port: port.into(), ..Default::default() };
         assert_eq!(serial("/dev/ttyUSB0").name_base(), "ttyUSB0");
         assert_eq!(serial("COM3").name_base(), "COM3");
+    }
+
+    #[test]
+    fn convert_report_parses_and_formats() {
+        let json = r#"{
+            "converted": 2,
+            "partial": 1,
+            "python2": 1,
+            "errors": 0,
+            "files": [
+                {"input": "/tmp/a.py", "output": "/tmp/a.rhai", "status": "converted"},
+                {"input": "/tmp/b.py", "output": "/tmp/b.rhai", "status": "partial", "todos": [{"line": 4, "message": "class Foo"}]},
+                {"input": "/tmp/c.py", "status": "python2", "error": "Python 2 script"}
+            ]
+        }"#;
+        let report: ConvertReport = serde_json::from_str(json).unwrap();
+        let text = format_convert_report(&report);
+        assert!(text.contains("b.py"), "{text}");
+        assert!(text.contains("line 4"), "{text}");
+        assert!(text.contains("c.py"), "{text}");
+        assert!(!text.contains("a.py"), "clean files stay quiet in summary: {text}");
     }
 }

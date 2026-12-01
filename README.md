@@ -542,6 +542,25 @@ other programs' memory (OpenCRT's passwords) or use the kernel's riskier
 calls. The lock stops surprises, not a script written to get round it: run
 only scripts you would run outside OpenCRT.
 
+### Converting SecureCRT Python scripts to Rhai
+**Script > Convert SecureCRT Scripts...** converts one or more SecureCRT
+Python 3 scripts (or a whole folder) into Rhai (`.rhai`) using the
+`opencrt-convert` helper. You can also run it directly from the command line:
+
+```
+opencrt-convert script.py              # writes script.rhai beside script.py
+opencrt-convert -o out/ scripts/       # converts a folder recursively
+opencrt-convert --json script.py       # machine-readable report
+```
+
+Importing SecureCRT sessions (**Tools > Import SecureCRT Sessions...**) also
+imports each session's logon script setting and converts referenced `.py`
+scripts into OpenCRT's `scripts` folder. Constructs that have no Rhai
+equivalent (such as classes or `subprocess` / `os.system`) are written with
+`// TODO:` comments that make Script Editor's Check fail until reviewed;
+single-file conversions open straight in the Script Editor. Python 2 scripts
+are refused without writing a `.rhai` file.
+
 ## Build and run
 Requires Rust (stable) and, on Windows, the MSVC build tools. On Linux, a C
 compiler and the fontconfig headers (Debian/Ubuntu: `build-essential

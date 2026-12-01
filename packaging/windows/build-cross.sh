@@ -23,6 +23,7 @@ docker run --rm -v "$PWD":/src -w /src -v opencrt-windows-cross:/cache \
     export CARGO_TARGET_DIR=target/windows-cross
     cargo build --release --target x86_64-pc-windows-gnu
     cargo build --release --target x86_64-pc-windows-gnu --manifest-path crates/opencrt-rdp/Cargo.toml
+    cargo build --release --target x86_64-pc-windows-gnu --manifest-path crates/opencrt-convert/Cargo.toml
 
     iscc="/cache/wine/drive_c/InnoSetup/ISCC.exe"
     if [ ! -f "$iscc" ]; then

@@ -862,9 +862,64 @@ fn built_in_font() -> Option<(Face, Option<Face>)> {
 }
 
 /// The built-in terminal font, then the ones installed on this machine.
-pub fn available_fonts() -> Vec<&'static str> {
-    let installed = MONO_FONTS.iter().filter(|f| f.regular.iter().any(|p| font_path(p).is_file())).map(|f| f.name);
-    std::iter::once(BUILT_IN_FONT).chain(installed).collect()
+pub fn available_fonts() -> Vec<String> {
+    let mut fonts: Vec<String> = std::iter::once(BUILT_IN_FONT)
+        .chain(MONO_FONTS.iter().filter(|f| f.regular.iter().any(|p| font_path(p).is_file())).map(|f| f.name))
+        .map(String::from)
+        .collect();
+    for (name, ..) in installed_fonts() {
+        if !fonts.iter().any(|f| f.eq_ignore_ascii_case(name)) {
+            fonts.push(name.clone());
+        }
+    }
+    fonts
+}
+
+/// Folders whose fixed-width fonts join the font list. Windows only: the file
+/// dialog shows C:\Windows\Fonts as the shell's Fonts view, which hides the files.
+#[cfg(windows)]
+fn font_dirs() -> Vec<PathBuf> {
+    let windir = std::env::var_os("WINDIR").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let user = std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Microsoft\Windows\Fonts"));
+    std::iter::once(windir.join("Fonts")).chain(user).collect()
+}
+#[cfg(not(windows))]
+fn font_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The installed fixed-width font families (name, regular file, bold file), read once per run
+/// so the list keeps its order between showing Global Options and saving it.
+fn installed_fonts() -> &'static [(String, PathBuf, Option<PathBuf>)] {
+    static FONTS: std::sync::OnceLock<Vec<(String, PathBuf, Option<PathBuf>)>> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| scan_fonts(&font_dirs()))
+}
+
+/// The fixed-width font families in `dirs` that have an upright regular face, by name.
+fn scan_fonts(dirs: &[PathBuf]) -> Vec<(String, PathBuf, Option<PathBuf>)> {
+    use swash::{Style, Weight, StringId};
+    let (mut regular, mut bold) = (Vec::new(), HashMap::new());
+    for path in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().filter_map(|e| Some(e.ok()?.path())) {
+        let Ok(file) = std::fs::File::open(&path) else { continue };
+        // SAFETY: as in Fallback::open; the mapping only lives for this loop step.
+        let Ok(map) = (unsafe { memmap2::Mmap::map(&file) }) else { continue };
+        // Mapped, so only the tables read below come from the disk.
+        let Some(font) = swash::FontRef::from_index(&map, 0) else { continue };
+        let attributes = font.attributes();
+        // Emoji and symbol fonts can be fixed-width too, but have no letters.
+        if !font.metrics(&[]).is_monospace || attributes.style() != Style::Normal || font.charmap().map('M') == 0 {
+            continue;
+        }
+        let Some(family) = font.localized_strings().find_by_id(StringId::Family, Some("en")).map(|s| s.to_string()) else { continue };
+        match attributes.weight() {
+            Weight::NORMAL => regular.push((family, path)),
+            Weight::BOLD => drop(bold.insert(family, path)),
+            _ => {}
+        }
+    }
+    regular.sort();
+    regular.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
+    regular.into_iter().map(|(name, path)| { let b = bold.remove(&name); (name, path, b) }).collect()
 }
 
 /// A font file (.ttf, .otf, .ttc) as a terminal font: its name, or why it cannot be one.
@@ -890,7 +945,10 @@ fn load_mono(name: &str) -> Option<(Face, Option<Face>)> {
         return Some((regular, bold.and_then(|b| load_first(&[&b.to_string_lossy()]))));
     }
     let named = MONO_FONTS.iter().filter(|f| f.name.eq_ignore_ascii_case(name));
-    named.clone().find_map(|f| Some((load_first(f.regular)?, load_first(f.bold)))).or_else(built_in_font)
+    let path = |p: &Path| load_first(&[&p.to_string_lossy()]);
+    named.clone().find_map(|f| Some((load_first(f.regular)?, load_first(f.bold))))
+        .or_else(|| installed_fonts().iter().filter(|f| f.0.eq_ignore_ascii_case(name)).find_map(|(_, r, b)| Some((path(r)?, b.as_deref().and_then(path)))))
+        .or_else(built_in_font)
 }
 
 /// Load the first font in `names` that exists and parses (first face of a collection).
@@ -1128,6 +1186,18 @@ mod tests {
         assert!(font_file_name(&fonts.join("IBMPlexSans-Regular.ttf")).is_err_and(|e| e.contains("fixed-width")));
         assert!(font_file_name(&fonts.join("OFL.txt")).is_err() && font_file_name(&fonts.join("none.ttf")).is_err());
         assert!(load_mono(&fonts.join("none.ttf").to_string_lossy()).is_some());
+    }
+
+    #[test]
+    fn finds_installed_fixed_width_fonts() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/fonts");
+        let found = scan_fonts(&[dir.clone(), dir.join("none")]);
+        let names: Vec<&str> = found.iter().map(|f| f.0.as_str()).collect();
+        // IBM Plex Sans is proportional, the symbols font has no letters, OFL.txt is no font,
+        // and a missing folder adds nothing.
+        assert_eq!(names, ["IBM Plex Mono"]);
+        assert_eq!(found[0].1, dir.join("IBMPlexMono-Regular.ttf"));
+        assert_eq!(found[0].2.as_deref(), Some(dir.join("IBMPlexMono-Bold.ttf").as_path()));
     }
 
     #[test]

@@ -34,7 +34,7 @@ chmod +x "$work/appimagetool"
 
 app=$work/OpenCRT.AppDir
 mkdir -p "$app/usr/bin" "$app/usr/share/doc/opencrt" "$app/usr/share/icons/hicolor/256x256/apps"
-for b in opencrt opencrt-rdp ocrt; do
+for b in opencrt opencrt-rdp opencrt-convert ocrt; do
     install -m 755 "$bin/$b" "$app/usr/bin/$b"
 done
 cp "$root/LICENSE" "$root/NOTICE" "$root/SLINT-LICENSE.md" "$root/crates/opencrt/ui/fonts/OFL.txt" "$notices"/THIRD-PARTY-NOTICES*.html "$app/usr/share/doc/opencrt/"
@@ -51,7 +51,7 @@ ARCH=$arch "$work/appimagetool" --appimage-extract-and-run --no-appstream --runt
 
 # What the AppImage holds, unpacked as a user's system would see it.
 (cd "$work" && "$image" --appimage-extract > /dev/null)
-for f in AppRun opencrt.desktop opencrt.png usr/bin/opencrt usr/bin/opencrt-rdp usr/bin/ocrt usr/share/doc/opencrt/LICENSE; do
+for f in AppRun opencrt.desktop opencrt.png usr/bin/opencrt usr/bin/opencrt-rdp usr/bin/opencrt-convert usr/bin/ocrt usr/share/doc/opencrt/LICENSE; do
     test -e "$work/squashfs-root/$f" || { echo "the AppImage lacks $f" >&2; exit 1; }
 done
 echo "$image"

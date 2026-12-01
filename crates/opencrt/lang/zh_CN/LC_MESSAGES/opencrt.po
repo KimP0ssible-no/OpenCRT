@@ -3254,6 +3254,15 @@ msgstr "通过 SCP 发送..."
 msgid "Receive SCP..."
 msgstr "通过 SCP 接收..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "转换 SecureCRT 脚本..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "转换 SecureCRT 脚本"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "选择要转换的 SecureCRT 脚本文件夹"
+
 msgid "Python scripts"
 msgstr "Python 脚本"
 
@@ -3271,3 +3280,30 @@ msgstr "SCP：正在发送..."
 
 msgid "SCP: receiving..."
 msgstr "SCP：正在接收..."
+
+msgid "Files..."
+msgstr "文件..."
+
+msgid "Folder..."
+msgstr "文件夹..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "选择要转换为 Rhai (.rhai) 的 Python 3 (.py) SecureCRT 脚本或脚本文件夹。"
+
+msgid "No Python (.py) scripts were found."
+msgstr "未找到 Python (.py) 脚本。"
+
+msgid "Converted {}."
+msgstr "已转换 {}。"
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "已转换，包含 {} 处 TODO；运行前请先处理。"
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "已转换：{}，部分转换 (TODO)：{}，拒绝的 Python 2：{}，错误：{}。"
+
+msgid " Converted logon scripts: {}."
+msgstr " 已转换登录脚本：{}。"
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "缺少脚本转换器 ({})；它必须安装在 OpenCRT 同目录下。"

@@ -5893,6 +5893,10 @@ export component MainWindow inherits Window {
                 title: @tr("Script Editor...");
                 activated => { root.menu("script-editor"); }
             }
+            MenuItem {
+                title: @tr("Convert SecureCRT Scripts...");
+                activated => { root.menu("convert-scripts"); }
+            }
             MenuSeparator {}
             MenuItem {
                 title: root.recording ? @tr("Stop Recording...") : @tr("Start Recording");

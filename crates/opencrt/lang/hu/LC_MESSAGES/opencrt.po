@@ -3255,6 +3255,15 @@ msgstr "Küldés SCP-vel..."
 msgid "Receive SCP..."
 msgstr "Fogadás SCP-vel..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "SecureCRT-szkriptek átalakítása..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "SecureCRT-szkriptek átalakítása"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "Átalakítandó SecureCRT-szkriptek mappája"
+
 msgid "Python scripts"
 msgstr "Python-szkriptek"
 
@@ -3272,3 +3281,30 @@ msgstr "SCP: küldés..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: fogadás..."
+
+msgid "Files..."
+msgstr "Fájlok..."
+
+msgid "Folder..."
+msgstr "Mappa..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Válasszon Python 3 (.py) SecureCRT-szkripteket vagy egy mappát a Rhai (.rhai) formátumra alakításhoz."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Nem találhatók Python (.py) szkriptek."
+
+msgid "Converted {}."
+msgstr "{} átalakítva."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "Átalakítva {} TODO bejegyzéssel; futtatás előtt javítsa ezeket."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "Átalakítva: {}, részleges (TODO): {}, Python 2 elutasítva: {}, hibák: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " Átalakított bejelentkezési szkriptek: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "A szkriptátalakító ({}) hiányzik; az OpenCRT mellett kell telepítve lennie."

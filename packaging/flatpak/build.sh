@@ -17,7 +17,7 @@ work=$root/target/flatpak
 rm -rf "$work"
 mkdir -p "$work/input" "$out"
 in=$work/input
-for b in opencrt opencrt-rdp ocrt; do
+for b in opencrt opencrt-rdp opencrt-convert ocrt; do
     install -m 755 "$bin/$b" "$in/$b"
 done
 cp "$root/LICENSE" "$root/NOTICE" "$root/SLINT-LICENSE.md" "$root/crates/opencrt/ui/fonts/OFL.txt" "$notices"/THIRD-PARTY-NOTICES*.html "$in/"

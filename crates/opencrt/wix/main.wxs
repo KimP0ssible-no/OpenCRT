@@ -22,6 +22,7 @@
                     <Component Id='App' Guid='3F0C4E8B-2B1D-4C6A-9E47-5D1A2C7B9E10' Win64='yes'>
                         <File Id='OpenCRT' Name='opencrt.exe' Source='$(var.CargoTargetBinDir)\opencrt.exe' KeyPath='yes'/>
                         <File Id='RdpHelper' Name='opencrt-rdp.exe' Source='$(var.CargoTargetBinDir)\opencrt-rdp.exe'/>
+                        <File Id='ConvertHelper' Name='opencrt-convert.exe' Source='$(var.CargoTargetBinDir)\opencrt-convert.exe'/>
                         <File Id='Cli' Name='ocrt.exe' Source='$(var.CargoTargetBinDir)\ocrt.exe'/>
                         <!-- The command-line tools (ocrt) on PATH. -->
                         <Environment Id='Path' Name='PATH' Value='[APPLICATIONFOLDER]' Permanent='no' Part='last' Action='set' System='yes'/>
@@ -31,6 +32,7 @@
                         <File Id='FontLicense' Name='OFL.txt' Source='crates\opencrt\ui\fonts\OFL.txt'/>
                         <File Id='Notices' Name='THIRD-PARTY-NOTICES.html' Source='$(var.CargoTargetDir)\THIRD-PARTY-NOTICES.html'/>
                         <File Id='NoticesRdp' Name='THIRD-PARTY-NOTICES-RDP.html' Source='$(var.CargoTargetDir)\THIRD-PARTY-NOTICES-RDP.html'/>
+                        <File Id='NoticesConvert' Name='THIRD-PARTY-NOTICES-CONVERT.html' Source='$(var.CargoTargetDir)\THIRD-PARTY-NOTICES-CONVERT.html'/>
                     </Component>
                 </Directory>
             </Directory>

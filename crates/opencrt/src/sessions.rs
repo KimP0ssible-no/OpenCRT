@@ -796,6 +796,9 @@ pub fn from_securecrt(text: &str, folder: &str, name: &str, config_dir: &str, gl
     if dword("Start Log Upon Connect") == Some(1) {
         s.log_file = securecrt_path(text("Log Filename V2"), config_dir);
     }
+    if dword("Use Script File") == Some(1) {
+        s.logon_script = securecrt_path(text("Script Filename V2"), config_dir);
+    }
     if let Some(scheme) = SCHEMES.iter().find(|c| c.name.eq_ignore_ascii_case(text("Color Scheme"))) {
         s.scheme = scheme.name.into();
     }
@@ -859,6 +862,12 @@ mod tests {
         assert_eq!(s.button_bar, "", "SecureCRT's Default bar is OpenCRT's default");
         let s = from_securecrt(&session.replace("=Test", "=<None>"), "SecureCRT", "web1", "/cfg", "").unwrap();
         assert_eq!(s.keyword_set, "");
+        let with_script = "S:\"Protocol Name\"=SSH2\r\nS:\"Hostname\"=web1\r\nD:\"Use Script File\"=00000001\r\nS:\"Script Filename V2\"=${VDS_CONFIG_PATH}/Scripts/login.py\r\n";
+        let s = from_securecrt(with_script, "SecureCRT", "web1", "/cfg", "").unwrap();
+        assert_eq!(s.logon_script, "/cfg/Scripts/login.py");
+        let disabled = with_script.replace("=00000001", "=00000000");
+        let s = from_securecrt(&disabled, "SecureCRT", "web1", "/cfg", "").unwrap();
+        assert_eq!(s.logon_script, "");
     }
 
     #[test]

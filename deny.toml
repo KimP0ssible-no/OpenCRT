@@ -1,7 +1,8 @@
-# cargo-deny: known vulnerabilities, licences and crate sources. The RDP
-# helper is its own workspace, so check both:
+# cargo-deny: known vulnerabilities, licences and crate sources. Helper
+# binaries have their own workspaces, so check each:
 #   cargo deny check
 #   cargo deny --manifest-path crates/opencrt-rdp/Cargo.toml check
+#   cargo deny --manifest-path crates/opencrt-convert/Cargo.toml check
 # The IronRDP crates patched in from crates/opencrt-rdp/vendor/ are path
 # dependencies, which advisories never match: watch IronRDP's own by hand.
 
@@ -55,3 +56,4 @@ multiple-versions = "allow"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+allow-git = ["https://github.com/astral-sh/ruff"]

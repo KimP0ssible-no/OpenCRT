@@ -20,6 +20,7 @@ extended-description = "Tabbed terminal client with a session manager, SFTP, por
 assets = [
     ["target/release/opencrt", "usr/bin/", "755"],
     ["target/release/opencrt-rdp", "usr/bin/", "755"],
+    ["target/release/opencrt-convert", "usr/bin/", "755"],
     ["target/release/ocrt", "usr/bin/", "755"],
     ["../../packaging/linux/opencrt.desktop", "usr/share/applications/", "644"],
     ["../../packaging/icons/opencrt-256.png", "usr/share/icons/hicolor/256x256/apps/opencrt.png", "644"],
@@ -29,6 +30,7 @@ assets = [
     ["ui/fonts/OFL.txt", "usr/share/doc/opencrt/OFL.txt", "644"],
     ["../../target/THIRD-PARTY-NOTICES.html", "usr/share/doc/opencrt/THIRD-PARTY-NOTICES.html", "644"],
     ["../../target/THIRD-PARTY-NOTICES-RDP.html", "usr/share/doc/opencrt/THIRD-PARTY-NOTICES-RDP.html", "644"],
+    ["../../target/THIRD-PARTY-NOTICES-CONVERT.html", "usr/share/doc/opencrt/THIRD-PARTY-NOTICES-CONVERT.html", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -42,6 +44,7 @@ requires = { glibc = ">= 2.28", "libstdc++" = "*", fontconfig = "*", git = "*", 
 assets = [
     { source = "target/release/opencrt", dest = "/usr/bin/opencrt", mode = "755" },
     { source = "target/release/opencrt-rdp", dest = "/usr/bin/opencrt-rdp", mode = "755" },
+    { source = "target/release/opencrt-convert", dest = "/usr/bin/opencrt-convert", mode = "755" },
     { source = "target/release/ocrt", dest = "/usr/bin/ocrt", mode = "755" },
     { source = "../../packaging/linux/opencrt.desktop", dest = "/usr/share/applications/opencrt.desktop", mode = "644" },
     { source = "../../packaging/icons/opencrt-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/opencrt.png", mode = "644" },
@@ -51,6 +54,7 @@ assets = [
     { source = "ui/fonts/OFL.txt", dest = "/usr/share/doc/opencrt/OFL.txt", mode = "644" },
     { source = "../../target/THIRD-PARTY-NOTICES.html", dest = "/usr/share/doc/opencrt/THIRD-PARTY-NOTICES.html", mode = "644" },
     { source = "../../target/THIRD-PARTY-NOTICES-RDP.html", dest = "/usr/share/doc/opencrt/THIRD-PARTY-NOTICES-RDP.html", mode = "644" },
+    { source = "../../target/THIRD-PARTY-NOTICES-CONVERT.html", dest = "/usr/share/doc/opencrt/THIRD-PARTY-NOTICES-CONVERT.html", mode = "644" },
 ]
 
 # macOS app bundle: `cargo bundle --release -p opencrt --bin opencrt`, run from
@@ -62,7 +66,7 @@ identifier = "org.opencrt.OpenCRT"
 icon = ["crates/opencrt/ui/opencrt.svg"]
 category = "public.app-category.developer-tools"
 short_description = "SSH, Telnet, serial and local terminal client"
-resources = ["LICENSE", "NOTICE", "SLINT-LICENSE.md", "crates/opencrt/ui/fonts/OFL.txt", "target/THIRD-PARTY-NOTICES.html", "target/THIRD-PARTY-NOTICES-RDP.html"]
+resources = ["LICENSE", "NOTICE", "SLINT-LICENSE.md", "crates/opencrt/ui/fonts/OFL.txt", "target/THIRD-PARTY-NOTICES.html", "target/THIRD-PARTY-NOTICES-RDP.html", "target/THIRD-PARTY-NOTICES-CONVERT.html"]
 osx = { info_plist_exts = ["packaging/macos/Info-extra.plist"] }
 
 [features]

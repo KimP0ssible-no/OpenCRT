@@ -499,10 +499,17 @@ fn run(source: &str, args: Vec<String>, ctx: Ctx) -> Result<(), String> {
     engine.run_with_scope(&mut scope, source).map_err(|e| e.to_string())
 }
 
-/// Syntax errors in `source`, with their position (function names are only
-/// looked up when it runs).
+/// Syntax errors and unresolved `// TODO:` conversion notes in `source`, with
+/// their position (function names are only looked up when it runs).
 pub fn check(source: &str) -> Result<(), String> {
-    Engine::new().compile(source).map(|_| ()).map_err(|e| e.to_string())
+    Engine::new().compile(source).map_err(|e| e.to_string())?;
+    for (idx, line) in source.lines().enumerate() {
+        if let Some(pos) = line.find("// TODO:").or_else(|| line.find("/* TODO:")) {
+            let note = line[pos..].trim();
+            return Err(format!("line {}: unresolved conversion note ({note})", idx + 1));
+        }
+    }
+    Ok(())
 }
 
 /// A wait of `secs` seconds; 0 or less waits for ever.
@@ -805,5 +812,14 @@ mod tests {
             assert!(matches!(next(&s), Request::Status(t) if t == want), "expected {want}");
         }
         assert!(matches!(next(&s), Request::Done(Err(e)) if e.contains("bad date format")));
+    }
+
+    #[test]
+    fn check_rejects_conversion_todos() {
+        assert!(check("let x = 1;\n").is_ok());
+        let err = check("let x = 1;\n// TODO: class Foo is not supported\n").unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        let inline_err = check("let x = () /* TODO: unsupported */;\n").unwrap_err();
+        assert!(inline_err.contains("line 1"), "{inline_err}");
     }
 }

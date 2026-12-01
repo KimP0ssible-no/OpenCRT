@@ -3274,3 +3274,39 @@ msgstr "SCP: qed jibgħat..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: qed jirċievi..."
+
+msgid "Convert SecureCRT Scripts..."
+msgstr "Ikkonverti skripts ta' SecureCRT..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "Ikkonverti skripts ta' SecureCRT"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "Fowlder ta' skripts ta' SecureCRT x'tikkonverti"
+
+msgid "Files..."
+msgstr "Fajls..."
+
+msgid "Folder..."
+msgstr "Fowlder..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Agħżel skripts ta' SecureCRT Python 3 (.py) jew fowlder ta' skripts biex tikkonvertihom f'Rhai (.rhai)."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Ma nstabu l-ebda skripts ta' Python (.py)."
+
+msgid "Converted {}."
+msgstr "Ikkonvertit {}."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "Ikkonvertit b'{} punt(i) TODO; irranġahom qabel tħaddmu."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "Ikkonvertiti: {}, parzjali (TODO): {}, Python 2 rifjutati: {}, żbalji: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " Skripts tal-aċċess ikkonvertiti: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "Il-konvertitur tal-iskripts ({}) nieqes; irid ikun installat ħdejn OpenCRT."

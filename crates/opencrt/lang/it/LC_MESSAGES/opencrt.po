@@ -3255,6 +3255,15 @@ msgstr "Invia tramite SCP..."
 msgid "Receive SCP..."
 msgstr "Ricevi tramite SCP..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "Converti script SecureCRT..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "Converti script SecureCRT"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "Cartella di script SecureCRT da convertire"
+
 msgid "Python scripts"
 msgstr "Script Python"
 
@@ -3272,3 +3281,30 @@ msgstr "SCP: invio..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: ricezione..."
+
+msgid "Files..."
+msgstr "File..."
+
+msgid "Folder..."
+msgstr "Cartella..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Scegli script SecureCRT Python 3 (.py) o una cartella di script da convertire in Rhai (.rhai)."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Nessuno script Python (.py) trovato."
+
+msgid "Converted {}."
+msgstr "{} convertito."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "Convertito con {} elemento/i TODO; correggili prima dell'esecuzione."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "Convertiti: {}, parziali (TODO): {}, Python 2 rifiutati: {}, errori: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " Script di accesso convertiti: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "Il convertitore di script ({}) manca; deve essere installato accanto a OpenCRT."

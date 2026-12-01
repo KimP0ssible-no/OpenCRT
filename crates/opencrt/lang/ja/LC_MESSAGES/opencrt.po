@@ -3254,6 +3254,15 @@ msgstr "SCP で送信..."
 msgid "Receive SCP..."
 msgstr "SCP で受信..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "SecureCRT スクリプトを変換..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "SecureCRT スクリプトを変換"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "変換する SecureCRT スクリプトのフォルダー"
+
 msgid "Python scripts"
 msgstr "Python スクリプト"
 
@@ -3271,3 +3280,30 @@ msgstr "SCP: 送信中..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: 受信中..."
+
+msgid "Files..."
+msgstr "ファイル..."
+
+msgid "Folder..."
+msgstr "フォルダー..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Rhai (.rhai) に変換する Python 3 (.py) の SecureCRT スクリプトまたはフォルダーを選択してください。"
+
+msgid "No Python (.py) scripts were found."
+msgstr "Python (.py) スクリプトが見つかりませんでした。"
+
+msgid "Converted {}."
+msgstr "{} を変換しました。"
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "{} 件の TODO 付きで変換しました。実行前に修正してください。"
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "変換済み: {}、一部変換 (TODO): {}、Python 2 拒否: {}、エラー: {}。"
+
+msgid " Converted logon scripts: {}."
+msgstr " 変換したログオンスクリプト: {}。"
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "スクリプト変換ツール ({}) が見つかりません。OpenCRT と同じ場所にインストールする必要があります。"

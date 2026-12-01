@@ -64,6 +64,7 @@ Root: HKA; Subkey: "Software\Classes\rlogin\shell\open\command"; ValueType: stri
 [Files]
 Source: "{#BinDir}\opencrt.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\opencrt-rdp.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\opencrt-convert.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\ocrt.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\..\NOTICE"; DestDir: "{app}"; DestName: "NOTICE.txt"; Flags: ignoreversion
@@ -71,6 +72,7 @@ Source: "..\..\SLINT-LICENSE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\crates\opencrt\ui\fonts\OFL.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\THIRD-PARTY-NOTICES.html"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\target\THIRD-PARTY-NOTICES-RDP.html"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\THIRD-PARTY-NOTICES-CONVERT.html"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\OpenCRT"; Filename: "{app}\opencrt.exe"

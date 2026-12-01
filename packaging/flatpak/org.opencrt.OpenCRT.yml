@@ -45,7 +45,7 @@ modules:
   - name: opencrt
     buildsystem: simple
     build-commands:
-      - install -Dm755 -t /app/bin opencrt opencrt-rdp ocrt
+      - install -Dm755 -t /app/bin opencrt opencrt-rdp opencrt-convert ocrt
       - install -Dm644 -t /app/share/doc/opencrt LICENSE NOTICE SLINT-LICENSE.md OFL.txt THIRD-PARTY-NOTICES*.html
       - install -Dm644 -t /app/share/applications opencrt.desktop
       - for s in 16 24 32 48 64 128 256; do install -Dm644 opencrt-$s.png /app/share/icons/hicolor/${s}x$s/apps/opencrt.png; done

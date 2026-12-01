@@ -3256,6 +3256,15 @@ msgstr "Pošalji putem SCP-a..."
 msgid "Receive SCP..."
 msgstr "Primi putem SCP-a..."
 
+msgid "Convert SecureCRT Scripts..."
+msgstr "Pretvori SecureCRT skripte..."
+
+msgid "Convert SecureCRT Scripts"
+msgstr "Pretvori SecureCRT skripte"
+
+msgid "Convert SecureCRT Scripts Folder"
+msgstr "Mapa sa SecureCRT skriptama za pretvorbu"
+
 msgid "Python scripts"
 msgstr "Python skripte"
 
@@ -3273,3 +3282,30 @@ msgstr "SCP: slanje..."
 
 msgid "SCP: receiving..."
 msgstr "SCP: primanje..."
+
+msgid "Files..."
+msgstr "Datoteke..."
+
+msgid "Folder..."
+msgstr "Mapa..."
+
+msgid "Choose Python 3 (.py) SecureCRT scripts or a folder of scripts to convert to Rhai (.rhai)."
+msgstr "Odaberite Python 3 (.py) SecureCRT skripte ili mapu sa skriptama za pretvorbu u Rhai (.rhai)."
+
+msgid "No Python (.py) scripts were found."
+msgstr "Nisu pronađene Python (.py) skripte."
+
+msgid "Converted {}."
+msgstr "Pretvoreno: {}."
+
+msgid "Converted with {} TODO item(s); fix them before running."
+msgstr "Pretvoreno uz {} TODO stavki; ispravite ih prije pokretanja."
+
+msgid "Converted: {}, partial (TODO): {}, Python 2 refused: {}, errors: {}."
+msgstr "Pretvoreno: {}, djelomično (TODO): {}, odbijeno Python 2: {}, pogreške: {}."
+
+msgid " Converted logon scripts: {}."
+msgstr " Pretvorene skripte prijave: {}."
+
+msgid "The script converter ({}) is missing; it must be installed next to OpenCRT."
+msgstr "Pretvarač skripti ({}) nedostaje; mora biti instaliran pokraj OpenCRT-a."

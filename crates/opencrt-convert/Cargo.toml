@@ -1,0 +1,32 @@
+[package]
+name = "opencrt-convert"
+version = "0.1.0"
+edition = "2024"
+description = "Convert SecureCRT Python 3 scripts to OpenCRT Rhai scripts"
+authors = ["Kim Attree"]
+license = "Apache-2.0"
+
+# Its own workspace: Ruff's Python parser is a git dependency and only this
+# converter needs it. Build into the shared target folder:
+#   cargo build --release --manifest-path crates/opencrt-convert/Cargo.toml --target-dir target
+[workspace]
+
+[dependencies]
+ruff_python_ast = { git = "https://github.com/astral-sh/ruff", tag = "0.14.4" }
+ruff_python_parser = { git = "https://github.com/astral-sh/ruff", tag = "0.14.4" }
+ruff_text_size = { git = "https://github.com/astral-sh/ruff", tag = "0.14.4" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.149"
+
+[dev-dependencies]
+rhai = "1.26.1"
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[build-dependencies]
+embed-resource = "3.0.12"

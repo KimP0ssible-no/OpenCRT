@@ -4325,3 +4325,43 @@ msgstr ""
 #: crates/opencrt/src/update.rs:331
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr ""
+
+#: crates/opencrt/ui/main.slint:3673
+msgid "SCP (SSH sessions)"
+msgstr ""
+
+#: crates/opencrt/ui/main.slint:4174
+msgid "SCP"
+msgstr ""
+
+#: crates/opencrt/ui/main.slint:5868
+msgid "Send SCP..."
+msgstr ""
+
+#: crates/opencrt/ui/main.slint:5873
+msgid "Receive SCP..."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7252
+msgid "Python scripts"
+msgstr ""
+
+#: crates/opencrt/src/app.rs:2681
+msgid "Remote file path:"
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7337
+msgid "SCP requires a connected SSH2 session."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7340
+msgid "An SCP transfer is already running in this tab."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7351
+msgid "SCP: sending..."
+msgstr ""
+
+#: crates/opencrt/src/app.rs:7369
+msgid "SCP: receiving..."
+msgstr ""

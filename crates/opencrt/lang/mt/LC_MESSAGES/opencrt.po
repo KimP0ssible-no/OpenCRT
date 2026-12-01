@@ -3244,3 +3244,33 @@ msgstr "Password għal {} fuq {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Niżżel il-.flatpak il-ġdid mill-paġna tar-rilaxx u installah b'flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (sessjonijiet SSH)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Ibgħat b'SCP..."
+
+msgid "Receive SCP..."
+msgstr "Irċievi b'SCP..."
+
+msgid "Python scripts"
+msgstr "Skripts Python"
+
+msgid "Remote file path:"
+msgstr "Mogħdija tal-fajl remot:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP jeħtieġ sessjoni SSH2 konnessa."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Trasferiment SCP diġà għaddej f'din it-tab."
+
+msgid "SCP: sending..."
+msgstr "SCP: qed jibgħat..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: qed jirċievi..."

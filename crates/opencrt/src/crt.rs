@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 use rhai::{Array, Dynamic, Engine, EvalAltResult, Map};
 use serde_json::Value;
 
-use crate::config::{Protocol, Session as Saved};
+use crate::config::{Options, Protocol, Session as Saved};
 use crate::input::Emulation;
-use crate::rhaiscript::{Ctx, Request, TabKey};
+use crate::rhaiscript::{CommandWindowInfo, CommandWindowOp, Ctx, Request, SessionInfo, TabKey, WindowInfo};
 
 type Res<T> = Result<T, Box<EvalAltResult>>;
 
@@ -49,6 +49,8 @@ pub(crate) struct State {
     /// Sessions opened by OpenSessionConfiguration or Session.Config: the
     /// path to save them as, and their settings.
     configs: RefCell<Vec<(String, Saved)>>,
+    /// Working copy of GlobalConfiguration options (loaded on first use).
+    global: RefCell<Option<Options>>,
 }
 
 pub(crate) type S = Rc<State>;
@@ -73,6 +75,10 @@ struct FileTransfer(S);
 struct Window(S);
 #[derive(Clone)]
 struct Config(S, usize);
+#[derive(Clone)]
+struct GlobalConfig(S);
+#[derive(Clone)]
+struct CommandWindow(S);
 
 /// The text of a script error.
 pub(crate) fn message(e: &EvalAltResult) -> String {
@@ -84,8 +90,8 @@ pub(crate) fn message(e: &EvalAltResult) -> String {
 
 impl State {
     pub(crate) fn new(ctx: Rc<Ctx>, args: Vec<String>) -> S {
-        let (flags, error, uploads, configs) = Default::default();
-        Rc::new(State { ctx, flags, args, error, uploads, ascii: Cell::new(false), configs })
+        let (flags, error, uploads, configs, global) = Default::default();
+        Rc::new(State { ctx, flags, args, error, uploads, ascii: Cell::new(false), configs, global })
     }
 
     fn flags(&self, tab: TabKey) -> Flags {
@@ -111,17 +117,43 @@ impl State {
         }
     }
 
-    /// The tab's caption and whether it is connected.
-    fn info(&self, tab: TabKey) -> Res<(String, bool)> {
+    /// The tab's 1-based index, caption, connected state, and whether it is selected.
+    fn tab_details(&self, tab: TabKey) -> Res<(usize, String, bool, bool)> {
         let tabs = self.ctx.tabs()?;
         let i = match tab {
             None => Some(tabs.script),
             Some(id) => tabs.tabs.iter().position(|t| t.0 == id),
         };
-        match i.and_then(|i| tabs.tabs.into_iter().nth(i)) {
-            Some((_, caption, connected)) => Ok((caption, connected)),
+        match i.and_then(|i| tabs.tabs.into_iter().nth(i).map(|t| (i, t))) {
+            Some((i, (_, caption, connected))) => Ok((i + 1, caption, connected, i == tabs.active)),
             None => self.fail("the tab was closed".into()),
         }
+    }
+
+    /// The tab's caption and whether it is connected.
+    fn info(&self, tab: TabKey) -> Res<(String, bool)> {
+        self.tab_details(tab).map(|(_, caption, connected, _)| (caption, connected))
+    }
+
+    fn session_info(&self, tab: TabKey) -> Res<SessionInfo> {
+        self.ctx.get(tab, Request::SessionInfo)
+    }
+
+    fn cw_info(&self) -> Res<CommandWindowInfo> {
+        self.ctx.get(None, |reply| Request::CommandWindow(CommandWindowOp::Get(reply)))
+    }
+
+    fn window_info(&self) -> Res<WindowInfo> {
+        self.ctx.get(None, Request::WindowInfo)
+    }
+
+    fn global_options(&self) -> Res<Options> {
+        if let Some(opts) = self.global.borrow().clone() {
+            return Ok(opts);
+        }
+        let opts = *self.ctx.get(None, Request::GlobalConfig)?;
+        *self.global.borrow_mut() = Some(opts.clone());
+        Ok(opts)
     }
 
     fn add_upload(&self, file: &str) -> Res<()> {
@@ -218,6 +250,98 @@ impl Config {
     }
 }
 
+impl GlobalConfig {
+    fn get(&mut self, name: &str) -> Res<Opt> {
+        let opts = self.0.global_options()?;
+        match get_global_option(&opts, name) {
+            Some(value) => Ok(value),
+            None => self.0.fail(format!("OpenCRT has no global option \"{name}\"")),
+        }
+    }
+
+    // shortcut: options OpenCRT does not have are ignored, matching SessionConfiguration.
+    fn set(&mut self, name: &str, value: Opt) -> Res<()> {
+        let mut opts = self.0.global_options()?;
+        set_global_option(&mut opts, name, &value).or_else(|e| self.0.fail(e))?;
+        *self.0.global.borrow_mut() = Some(opts);
+        Ok(())
+    }
+
+    fn save(&mut self) -> Res<()> {
+        let opts = self.0.global_options()?;
+        if let Err(e) = self.0.ctx.get(None, |reply| Request::SaveGlobalConfig { options: Box::new(opts), reply })? {
+            return self.0.fail(format!("cannot save global configuration: {e}"));
+        }
+        Ok(())
+    }
+}
+
+/// A global option by its SecureCRT name; None for one OpenCRT does not have.
+fn get_global_option(o: &Options, name: &str) -> Option<Opt> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "show toolbar" => Opt::Number(o.show_toolbar as i64),
+        "show status bar" => Opt::Number(o.show_statusbar as i64),
+        "show button bar" => Opt::Number(o.show_button_bar as i64),
+        "show command window" => Opt::Number(o.show_command_window as i64),
+        "show session manager" => Opt::Number(o.session_manager_open as i64),
+        "show command manager" => Opt::Number(o.command_manager_open as i64),
+        "show menu bar" => Opt::Number(o.show_menubar as i64),
+        "show connect bar" => Opt::Number(o.show_connect_bar as i64),
+        "copy on select" => Opt::Number(o.copy_on_select as i64),
+        "paste on right button" => Opt::Number(o.paste_on_right_click as i64),
+        "paste on middle button" => Opt::Number(o.paste_on_middle_click as i64),
+        "auto reconnect" => Opt::Number(o.auto_reconnect as i64),
+        "confirm disconnect" => Opt::Number(o.confirm_disconnect as i64),
+        "download folder" | "default download folder" => Opt::Text(o.download_folder.clone()),
+        "ssh2 identity filename" | "identity filename v2" => Opt::Text(o.global_key.clone()),
+        "scrollback" => Opt::Number(o.scrollback as i64),
+        "color scheme" => Opt::Text(o.scheme.clone()),
+        "font" => Opt::Text(o.font.clone()),
+        "font size" => Opt::Number(o.font_points.round() as i64),
+        "language" => Opt::Text(o.language.clone()),
+        "printer" | "active printer" => Opt::Text(o.print_printer.clone()),
+        "word delimiter chars" => Opt::Text(o.word_delimiters.clone()),
+        "config path" | "configuration folder" => Opt::Text(crate::config::dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()),
+        _ => return None,
+    })
+}
+
+fn set_global_option(o: &mut Options, name: &str, value: &Opt) -> Result<(), String> {
+    let flag = |v: &Opt| -> Result<bool, String> { Ok(v.number(name)? != 0) };
+    match name.to_ascii_lowercase().as_str() {
+        "show toolbar" => o.show_toolbar = flag(value)?,
+        "show status bar" => o.show_statusbar = flag(value)?,
+        "show button bar" => o.show_button_bar = flag(value)?,
+        "show command window" => o.show_command_window = flag(value)?,
+        "show session manager" => o.session_manager_open = flag(value)?,
+        "show command manager" => o.command_manager_open = flag(value)?,
+        "show menu bar" => o.show_menubar = flag(value)?,
+        "show connect bar" => o.show_connect_bar = flag(value)?,
+        "copy on select" => o.copy_on_select = flag(value)?,
+        "paste on right button" => o.paste_on_right_click = flag(value)?,
+        "paste on middle button" => o.paste_on_middle_click = flag(value)?,
+        "auto reconnect" => o.auto_reconnect = flag(value)?,
+        "confirm disconnect" => o.confirm_disconnect = flag(value)?,
+        "download folder" | "default download folder" => o.download_folder = value.text(),
+        "ssh2 identity filename" | "identity filename v2" => o.global_key = value.text(),
+        "scrollback" => o.scrollback = usize::try_from(value.number(name)?).map_err(|_| format!("global option \"{name}\" is out of range"))?,
+        "color scheme" => o.scheme = value.text(),
+        "font" => o.font = value.text(),
+        "font size" => {
+            let n = value.number(name)?;
+            if !(6..=72).contains(&n) {
+                return Err(format!("global option \"{name}\" is out of range"));
+            }
+            o.font_points = n as f32;
+        }
+        "language" => o.language = value.text(),
+        "printer" | "active printer" => o.print_printer = value.text(),
+        "word delimiter chars" => o.word_delimiters = value.text(),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// A session option's value: SecureCRT's options are strings or numbers.
 #[derive(Clone, Debug, PartialEq)]
 enum Opt {
@@ -300,6 +424,22 @@ fn get_option(s: &Saved, name: &str) -> Option<Opt> {
         "keyword set" => Opt::Text(s.keyword_set.clone()),
         "rows" => Opt::Number(s.rows.into()),
         "cols" => Opt::Number(s.columns.into()),
+        "firewall name" | "proxy" => Opt::Text(s.proxy.clone()),
+        "backspace sends delete" => Opt::Number((!s.backspace_ctrl_h) as i64),
+        "log raw" => Opt::Number(s.log_raw as i64),
+        "log timestamps" => Opt::Number(s.log_timestamps as i64),
+        "custom log data upon connect" | "log on connect text" => Opt::Text(s.log_connect_text.clone()),
+        "custom log data upon disconnect" | "log on disconnect text" => Opt::Text(s.log_disconnect_text.clone()),
+        "custom log data on each line" | "log each line text" => Opt::Text(s.log_line_text.clone()),
+        "serial port" | "com port" => Opt::Text(s.serial_port.clone()),
+        "baud rate" => Opt::Number(s.baud.into()),
+        "forward agent" => Opt::Number(s.forward_agent as i64),
+        "forward x11" => Opt::Number(s.forward_x11 as i64),
+        "compression" => Opt::Number(s.compression as i64),
+        "button bar" => Opt::Text(s.button_bar.clone()),
+        "jump host" => Opt::Text(s.jump_host.clone()),
+        "anti-idle string" => Opt::Text(s.anti_idle.clone()),
+        "anti-idle seconds" => Opt::Number(s.anti_idle_secs.into()),
         _ => return None,
     })
 }
@@ -308,6 +448,7 @@ fn get_option(s: &Saved, name: &str) -> Option<Opt> {
 /// (or only derives, as "Use Script File") is left alone.
 fn set_option(s: &mut Saved, name: &str, value: &Opt) -> Result<(), String> {
     let small = |n: i64| u16::try_from(n).map_err(|_| format!("session option \"{name}\" is out of range"));
+    let u32_val = |n: i64| u32::try_from(n).map_err(|_| format!("session option \"{name}\" is out of range"));
     fn pick<T: Copy>(list: &[(&str, T)], name: &str, value: &Opt) -> Result<T, String> {
         let text = value.text();
         list.iter().find(|(n, _)| n.eq_ignore_ascii_case(&text)).map(|&(_, v)| v).ok_or_else(|| format!("OpenCRT has no {name} \"{text}\""))
@@ -326,6 +467,22 @@ fn set_option(s: &mut Saved, name: &str, value: &Opt) -> Result<(), String> {
         "keyword set" => s.keyword_set = value.text(),
         "rows" => s.rows = small(value.number(name)?)?,
         "cols" => s.columns = small(value.number(name)?)?,
+        "firewall name" | "proxy" => s.proxy = value.text(),
+        "backspace sends delete" => s.backspace_ctrl_h = value.number(name)? == 0,
+        "log raw" => s.log_raw = value.number(name)? != 0,
+        "log timestamps" => s.log_timestamps = value.number(name)? != 0,
+        "custom log data upon connect" | "log on connect text" => s.log_connect_text = value.text(),
+        "custom log data upon disconnect" | "log on disconnect text" => s.log_disconnect_text = value.text(),
+        "custom log data on each line" | "log each line text" => s.log_line_text = value.text(),
+        "serial port" | "com port" => s.serial_port = value.text(),
+        "baud rate" => s.baud = u32_val(value.number(name)?)?,
+        "forward agent" => s.forward_agent = value.number(name)? != 0,
+        "forward x11" => s.forward_x11 = value.number(name)? != 0,
+        "compression" => s.compression = value.number(name)? != 0,
+        "button bar" => s.button_bar = value.text(),
+        "jump host" => s.jump_host = value.text(),
+        "anti-idle string" => s.anti_idle = value.text(),
+        "anti-idle seconds" => s.anti_idle_secs = u32_val(value.number(name)?)?,
         _ => {}
     }
     Ok(())
@@ -359,6 +516,131 @@ fn region(text: &str, cols: usize, (r1, c1, r2, c2): (i64, i64, i64, i64), sep: 
     (at(r1)..=at(r2)).map(row).collect::<Vec<_>>().join(sep)
 }
 
+/// Parse SecureCRT's `Screen.SendKeys` notation into terminal bytes:
+/// `~` / `{ENTER}` -> `\r`, `^x` -> Ctrl+x, `%x` -> Alt+x (`\x1b` + x),
+/// `+x` -> Shift+x (uppercase), `{KEY}` / `{KEY N}` for function/navigation keys.
+pub(crate) fn parse_send_keys(keys: &str) -> Vec<u8> {
+    fn named_key(name: &str) -> Option<&'static [u8]> {
+        Some(match name.to_ascii_uppercase().as_str() {
+            "ENTER" | "RETURN" => b"\r",
+            "TAB" => b"\t",
+            "BS" | "BACKSPACE" | "BKSP" => b"\x7f",
+            "ESC" | "ESCAPE" => b"\x1b",
+            "UP" => b"\x1b[A",
+            "DOWN" => b"\x1b[B",
+            "RIGHT" => b"\x1b[C",
+            "LEFT" => b"\x1b[D",
+            "HOME" => b"\x1b[H",
+            "END" => b"\x1b[F",
+            "PGUP" | "PAGEUP" => b"\x1b[5~",
+            "PGDN" | "PAGEDOWN" => b"\x1b[6~",
+            "INS" | "INSERT" => b"\x1b[2~",
+            "DEL" | "DELETE" => b"\x1b[3~",
+            "F1" => b"\x1bOP",
+            "F2" => b"\x1bOQ",
+            "F3" => b"\x1bOR",
+            "F4" => b"\x1bOS",
+            "F5" => b"\x1b[15~",
+            "F6" => b"\x1b[17~",
+            "F7" => b"\x1b[18~",
+            "F8" => b"\x1b[19~",
+            "F9" => b"\x1b[20~",
+            "F10" => b"\x1b[21~",
+            "F11" => b"\x1b[23~",
+            "F12" => b"\x1b[24~",
+            "SPACE" => b" ",
+            "BREAK" => b"\x03",
+            _ => return None,
+        })
+    }
+
+    fn apply_mods(bytes: &[u8], ctrl: bool, alt: bool, shift: bool, out: &mut Vec<u8>) {
+        if alt {
+            out.push(0x1b);
+        }
+        if ctrl && bytes.len() == 1 {
+            let b = bytes[0];
+            let c = match b {
+                b'a'..=b'z' => b - b'a' + 1,
+                b'A'..=b'Z' => b - b'A' + 1,
+                b'@' => 0,
+                b'['..=b'_' => b - b'@',
+                b'?' => 0x7f,
+                _ => b,
+            };
+            out.push(c);
+        } else if shift && bytes.len() == 1 && bytes[0].is_ascii_lowercase() {
+            out.push(bytes[0].to_ascii_uppercase());
+        } else {
+            out.extend_from_slice(bytes);
+        }
+    }
+
+    let mut out = Vec::with_capacity(keys.len());
+    let chars: Vec<char> = keys.chars().collect();
+    let mut i = 0;
+    let (mut ctrl, mut alt, mut shift) = (false, false, false);
+    while i < chars.len() {
+        match chars[i] {
+            '^' => {
+                ctrl = true;
+                i += 1;
+            }
+            '%' => {
+                alt = true;
+                i += 1;
+            }
+            '+' => {
+                shift = true;
+                i += 1;
+            }
+            '~' => {
+                apply_mods(b"\r", ctrl, alt, shift, &mut out);
+                (ctrl, alt, shift) = (false, false, false);
+                i += 1;
+            }
+            '{' => {
+                // Handle literal `{{}` and `{}}` as well as `{KEY}` / `{KEY N}`.
+                let start = i + 1;
+                let end = if chars.get(start) == Some(&'}') && chars.get(start + 1) == Some(&'}') {
+                    Some(start + 1)
+                } else {
+                    (start..chars.len()).find(|&j| chars[j] == '}')
+                };
+                if let Some(end) = end {
+                    let inside: String = chars[start..end].iter().collect();
+                    let (key, count) = match inside.rsplit_once(' ') {
+                        Some((k, n)) if !k.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+                            (k, n.parse::<usize>().unwrap_or(1).clamp(1, 1000))
+                        }
+                        _ => (inside.as_str(), 1),
+                    };
+                    let seq: Vec<u8> = match named_key(key) {
+                        Some(b) => b.to_vec(),
+                        None => key.as_bytes().to_vec(),
+                    };
+                    for _ in 0..count {
+                        apply_mods(&seq, ctrl, alt, shift, &mut out);
+                    }
+                    (ctrl, alt, shift) = (false, false, false);
+                    i = end + 1;
+                } else {
+                    apply_mods(b"{", ctrl, alt, shift, &mut out);
+                    (ctrl, alt, shift) = (false, false, false);
+                    i += 1;
+                }
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                apply_mods(c.encode_utf8(&mut buf).as_bytes(), ctrl, alt, shift, &mut out);
+                (ctrl, alt, shift) = (false, false, false);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 impl Screen {
     fn send(&mut self, text: &str) -> Res<()> {
         let Screen(s, tab) = self;
@@ -368,6 +650,36 @@ impl Screen {
             s.ctx.clear(*tab);
         }
         s.ctx.ask(*tab, Request::Send(text.as_bytes().to_vec()))
+    }
+
+    fn send_keys(&mut self, keys: &str) -> Res<()> {
+        let Screen(s, tab) = self;
+        s.ctx.watch(*tab)?;
+        if !s.flags(*tab).sync {
+            s.ctx.clear(*tab);
+        }
+        s.ctx.ask(*tab, Request::Send(parse_send_keys(keys)))
+    }
+
+    fn send_special(&mut self, name: &str) -> Res<()> {
+        self.0.ctx.ask(self.1, Request::SendSpecial(name.to_string()))
+    }
+
+    fn clear(&mut self, what: i64) -> Res<()> {
+        // SecureCRT Screen.Clear(0) = screen, Screen.Clear(1) = screen + scrollback.
+        self.0.ctx.ask(self.1, Request::Clear(what != 0))
+    }
+
+    fn wait_key(&mut self, timeout: Option<Duration>) -> Res<bool> {
+        let count = |s: &mut Screen| s.0.ctx.screen(s.1).map(|i| i.key_presses);
+        let (start, deadline) = (count(self)?, timeout.map(|t| Instant::now() + t));
+        while deadline.is_none_or(|d| Instant::now() < d) {
+            self.0.ctx.sleep(50)?;
+            if count(self)? != start {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The index of the text seen first and the output before it.
@@ -413,6 +725,33 @@ impl Session {
         match self.connect(spec, false)? {
             Some((id, up)) if up || quiet => Ok(Some(id)),
             _ => self.0.fail(format!("cannot connect to \"{spec}\"")),
+        }
+    }
+
+    fn log(&mut self, enable: bool, append: bool, raw: bool, use_session_options: bool) -> Res<()> {
+        if let Err(e) = self.0.ctx.get(self.1, |reply| Request::Log { enable, append, raw, use_session_options, reply })? {
+            return self.0.fail(e);
+        }
+        Ok(())
+    }
+
+    fn lock(&mut self, password: &str, hide: bool, lock: bool) -> Res<bool> {
+        self.0.ctx.get(self.1, |reply| Request::Lock { password: password.to_string(), hide, lock, reply })
+    }
+}
+
+impl Tab {
+    fn clone_tab(&mut self) -> Res<Tab> {
+        match self.0.ctx.get(self.1, Request::CloneTab)? {
+            Some(id) => Ok(Tab(self.0.clone(), Some(id))),
+            None => self.0.fail("cannot clone this tab".into()),
+        }
+    }
+
+    fn connect_sftp(&mut self) -> Res<Tab> {
+        match self.0.ctx.get(self.1, Request::ConnectSftp)? {
+            Some(id) => Ok(Tab(self.0.clone(), Some(id))),
+            None => self.0.fail("SFTP requires an SSH2 tab".into()),
         }
     }
 }
@@ -502,8 +841,19 @@ pub fn register(engine: &mut Engine, ctx: &Rc<Ctx>, args: Vec<String>) {
         .register_get("Arguments", |c: &mut Crt| Arguments(c.0.clone()))
         .register_get("FileTransfer", |c: &mut Crt| FileTransfer(c.0.clone()))
         .register_get("Window", |c: &mut Crt| Window(c.0.clone()))
+        .register_get("GlobalConfiguration", |c: &mut Crt| GlobalConfig(c.0.clone()))
+        .register_get("CommandWindow", |c: &mut Crt| CommandWindow(c.0.clone()))
         .register_get("ScriptFullName", |c: &mut Crt| c.0.ctx.path.as_ref().map_or(String::new(), |p| p.to_string_lossy().into_owned()))
         .register_get("Version", |_: &mut Crt| env!("CARGO_PKG_VERSION").to_string())
+        .register_get_set(
+            "ActivePrinter",
+            |c: &mut Crt| c.0.global_options().map(|o| o.print_printer),
+            |c: &mut Crt, name: String| {
+                let mut gc = GlobalConfig(c.0.clone());
+                gc.set("Active Printer", Opt::Text(name))?;
+                gc.save()
+            },
+        )
         .register_fn("Sleep", |c: &mut Crt, ms: i64| c.0.ctx.sleep(ms))
         .register_fn("GetScriptTab", |c: &mut Crt| Tab(c.0.clone(), None))
         .register_fn("GetActiveTab", |c: &mut Crt| {
@@ -522,12 +872,24 @@ pub fn register(engine: &mut Engine, ctx: &Rc<Ctx>, args: Vec<String>) {
         .register_type_with_name::<Tab>("Tab")
         .register_get("Screen", |t: &mut Tab| Screen(t.0.clone(), t.1))
         .register_get("Session", |t: &mut Tab| Session(t.0.clone(), t.1))
-        .register_get("Caption", |t: &mut Tab| t.0.info(t.1).map(|(caption, _)| caption))
-        .register_fn("Activate", |t: &mut Tab| t.0.ctx.ask(t.1, Request::Activate));
+        .register_get_set(
+            "Caption",
+            |t: &mut Tab| t.0.info(t.1).map(|(caption, _)| caption),
+            |t: &mut Tab, caption: String| t.0.ctx.ask(t.1, Request::SetCaption(caption)),
+        )
+        .register_get("Index", |t: &mut Tab| t.0.tab_details(t.1).map(|(index, _, _, _)| index as i64))
+        .register_get("Selected", |t: &mut Tab| t.0.tab_details(t.1).map(|(_, _, _, selected)| selected))
+        .register_fn("Activate", |t: &mut Tab| t.0.ctx.ask(t.1, Request::Activate))
+        .register_fn("Close", |t: &mut Tab| t.0.ctx.ask(t.1, Request::Close))
+        .register_fn("Clone", |t: &mut Tab| t.clone_tab())
+        .register_fn("ConnectSftp", |t: &mut Tab| t.connect_sftp());
 
     engine
         .register_type_with_name::<Screen>("Screen")
         .register_fn("Send", Screen::send)
+        .register_fn("Send", |s: &mut Screen, text: &str, _special: bool| s.send(text))
+        .register_fn("SendKeys", Screen::send_keys)
+        .register_fn("SendSpecial", Screen::send_special)
         .register_fn("WaitForString", |s: &mut Screen, text: Dynamic| s.wait(texts(text), None).map(|f| f.is_some()))
         .register_fn("WaitForString", |s: &mut Screen, text: Dynamic, t: Dynamic| s.wait(texts(text), limit(t, false)).map(|f| f.is_some()))
         .register_fn("WaitForString", |s: &mut Screen, text: Dynamic, t: Dynamic, ms: bool| s.wait(texts(text), limit(t, ms)).map(|f| f.is_some()))
@@ -540,9 +902,13 @@ pub fn register(engine: &mut Engine, ctx: &Rc<Ctx>, args: Vec<String>) {
         .register_fn("WaitForCursor", |s: &mut Screen| s.wait_cursor(None))
         .register_fn("WaitForCursor", |s: &mut Screen, t: Dynamic| s.wait_cursor(limit(t, false)))
         .register_fn("WaitForCursor", |s: &mut Screen, t: Dynamic, ms: bool| s.wait_cursor(limit(t, ms)))
+        .register_fn("WaitForKey", |s: &mut Screen| s.wait_key(None))
+        .register_fn("WaitForKey", |s: &mut Screen, t: Dynamic| s.wait_key(limit(t, false)))
+        .register_fn("WaitForKey", |s: &mut Screen, t: Dynamic, ms: bool| s.wait_key(limit(t, ms)))
         .register_fn("Get", |s: &mut Screen, r1: i64, c1: i64, r2: i64, c2: i64| s.get((r1, c1, r2, c2), ""))
         .register_fn("Get2", |s: &mut Screen, r1: i64, c1: i64, r2: i64, c2: i64| s.get((r1, c1, r2, c2), "\r\n"))
-        .register_fn("Clear", |s: &mut Screen| s.0.ctx.ask(s.1, Request::Clear))
+        .register_fn("Clear", |s: &mut Screen| s.clear(0))
+        .register_fn("Clear", |s: &mut Screen, what: i64| s.clear(what))
         .register_get("CurrentRow", |s: &mut Screen| s.0.ctx.screen(s.1).map(|i| i.row as i64))
         .register_get("CurrentColumn", |s: &mut Screen| s.0.ctx.screen(s.1).map(|i| i.col as i64))
         .register_get("Rows", |s: &mut Screen| s.0.ctx.screen(s.1).map(|i| i.rows as i64))
@@ -556,13 +922,37 @@ pub fn register(engine: &mut Engine, ctx: &Rc<Ctx>, args: Vec<String>) {
     engine
         .register_type_with_name::<Session>("Session")
         .register_fn("Connect", |s: &mut Session, spec: &str| s.connect(spec, true).map(|_| ()))
+        .register_fn("Connect", |s: &mut Session, spec: &str, _wait: bool| s.connect(spec, true).map(|_| ()))
+        .register_fn("Connect", |s: &mut Session, spec: &str, _wait: bool, quiet: bool| match s.connect(spec, true) {
+            Err(_) if quiet => Ok(()),
+            made => made.map(|_| ()),
+        })
         .register_fn("ConnectInTab", |s: &mut Session, spec: &str| s.connect_in_tab(spec, false).map(|t| Tab(s.0.clone(), t)))
         .register_fn("ConnectInTab", |s: &mut Session, spec: &str, _auth: bool| s.connect_in_tab(spec, false).map(|t| Tab(s.0.clone(), t)))
         .register_fn("ConnectInTab", |s: &mut Session, spec: &str, _auth: bool, quiet: bool| s.connect_in_tab(spec, quiet).map(|t| Tab(s.0.clone(), t)))
         .register_fn("Disconnect", |s: &mut Session| s.0.ctx.ask(s.1, Request::Disconnect))
         .register_fn("SetStatusText", |s: &mut Session, text: &str| s.0.ctx.ask(s.1, Request::Status(text.to_string())))
+        .register_fn("Log", |s: &mut Session, enable: bool| s.log(enable, false, false, false))
+        .register_fn("Log", |s: &mut Session, enable: bool, append: bool| s.log(enable, append, false, false))
+        .register_fn("Log", |s: &mut Session, enable: bool, append: bool, raw: bool| s.log(enable, append, raw, false))
+        .register_fn("LogUsingSessionOptions", |s: &mut Session| s.log(true, true, false, true))
+        .register_fn("Lock", |s: &mut Session, password: &str| s.lock(password, false, true))
+        .register_fn("Lock", |s: &mut Session, password: &str, hide: bool| s.lock(password, hide, true))
+        .register_fn("Unlock", |s: &mut Session, password: &str| s.lock(password, false, false))
         .register_get("Connected", |s: &mut Session| s.0.info(s.1).map(|(_, up)| up))
-        .register_get("Config", |s: &mut Session| s.0.open_config(s.1, None));
+        .register_get("Config", |s: &mut Session| s.0.open_config(s.1, None))
+        .register_get_set(
+            "LogFileName",
+            |s: &mut Session| s.0.session_info(s.1).map(|i| i.log_file),
+            |s: &mut Session, path: String| s.0.ctx.ask(s.1, Request::SetLogFile(path)),
+        )
+        .register_get("Logging", |s: &mut Session| s.0.session_info(s.1).map(|i| i.logging))
+        .register_get("Locked", |s: &mut Session| s.0.session_info(s.1).map(|i| i.locked))
+        .register_get("RemoteAddress", |s: &mut Session| s.0.session_info(s.1).map(|i| i.remote_address))
+        .register_get("RemotePort", |s: &mut Session| s.0.session_info(s.1).map(|i| i.remote_port as i64))
+        .register_get("LocalAddress", |s: &mut Session| s.0.session_info(s.1).map(|i| i.local_address))
+        .register_get("Username", |s: &mut Session| s.0.session_info(s.1).map(|i| i.username))
+        .register_get("Path", |s: &mut Session| s.0.session_info(s.1).map(|i| i.path));
 
     engine
         .register_type_with_name::<Config>("SessionConfiguration")
@@ -575,6 +965,41 @@ pub fn register(engine: &mut Engine, ctx: &Rc<Ctx>, args: Vec<String>) {
         .register_fn("SetOption", |c: &mut Config, name: &str, value: Dynamic| c.set(name, Opt::from_dynamic(value)))
         .register_fn("Save", |c: &mut Config| c.save(None))
         .register_fn("Save", |c: &mut Config, path: &str| c.save(Some(path)));
+
+    engine
+        .register_type_with_name::<GlobalConfig>("GlobalConfiguration")
+        .register_fn("GetOption", |g: &mut GlobalConfig, name: &str| {
+            g.get(name).map(|value| match value {
+                Opt::Text(t) => Dynamic::from(t),
+                Opt::Number(n) => Dynamic::from_int(n),
+            })
+        })
+        .register_fn("SetOption", |g: &mut GlobalConfig, name: &str, value: Dynamic| g.set(name, Opt::from_dynamic(value)))
+        .register_fn("Save", |g: &mut GlobalConfig| g.save());
+
+    engine
+        .register_type_with_name::<CommandWindow>("CommandWindow")
+        .register_get_set(
+            "Text",
+            |c: &mut CommandWindow| c.0.cw_info().map(|i| i.text),
+            |c: &mut CommandWindow, text: String| c.0.ctx.ask(None, Request::CommandWindow(CommandWindowOp::SetText(text))),
+        )
+        .register_get_set(
+            "Visible",
+            |c: &mut CommandWindow| c.0.cw_info().map(|i| i.visible),
+            |c: &mut CommandWindow, on: bool| c.0.ctx.ask(None, Request::CommandWindow(CommandWindowOp::SetVisible(on))),
+        )
+        .register_get_set(
+            "SendToAllSessions",
+            |c: &mut CommandWindow| c.0.cw_info().map(|i| i.send_to_all),
+            |c: &mut CommandWindow, on: bool| c.0.ctx.ask(None, Request::CommandWindow(CommandWindowOp::SetSendToAll(on))),
+        )
+        .register_get_set(
+            "SendCharactersImmediately",
+            |c: &mut CommandWindow| c.0.cw_info().map(|i| i.send_immediately),
+            |c: &mut CommandWindow, on: bool| c.0.ctx.ask(None, Request::CommandWindow(CommandWindowOp::SetSendCharsImmediately(on))),
+        )
+        .register_fn("Send", |c: &mut CommandWindow| c.0.ctx.ask(None, Request::CommandWindow(CommandWindowOp::Send)));
 
     engine
         .register_type_with_name::<Dialog>("Dialog")
@@ -598,7 +1023,12 @@ pub fn register(engine: &mut Engine, ctx: &Rc<Ctx>, args: Vec<String>) {
         .register_get("Text", |c: &mut Clipboard| c.0.ctx.get(None, Request::Clipboard))
         .register_set("Text", |c: &mut Clipboard, text: String| c.0.ctx.ask(None, Request::SetClipboard(text)));
 
-    engine.register_type_with_name::<Window>("Window").register_get("Caption", |w: &mut Window| w.0.info(None).map(|(caption, _)| caption));
+    engine
+        .register_type_with_name::<Window>("Window")
+        .register_get("Caption", |w: &mut Window| w.0.info(None).map(|(caption, _)| caption))
+        .register_get("Active", |w: &mut Window| w.0.window_info().map(|i| i.active))
+        .register_get("State", |w: &mut Window| w.0.window_info().map(|i| i.state))
+        .register_fn("Show", |w: &mut Window, state: i64| w.0.ctx.ask(None, Request::WindowShow(state)));
 
     engine
         .register_type_with_name::<FileTransfer>("FileTransfer")
@@ -606,12 +1036,18 @@ pub fn register(engine: &mut Engine, ctx: &Rc<Ctx>, args: Vec<String>) {
         .register_get_set("ZmodemUploadAscii", |f: &mut FileTransfer| f.0.ascii.get(), |f: &mut FileTransfer, on: bool| f.0.ascii.set(on))
         .register_fn("AddToUploadList", |f: &mut FileTransfer, file: &str| f.0.add_upload(file))
         .register_fn("ClearUploadList", |f: &mut FileTransfer| f.0.clear_uploads())
+        .register_fn("SendAscii", |f: &mut FileTransfer, file: &str| f.0.ctx.transfer("ascii", true, Some(file)))
+        .register_fn("SendBinary", |f: &mut FileTransfer, file: &str| f.0.ctx.transfer("binary", true, Some(file)))
+        .register_fn("ReceiveAscii", |f: &mut FileTransfer, file: &str| f.0.ctx.transfer("ascii", false, Some(file)))
+        .register_fn("SendZmodem", |f: &mut FileTransfer| f.0.send_uploads("Zmodem"))
         .register_fn("SendXmodem", |f: &mut FileTransfer, file: &str| f.0.transfer("Xmodem", true, Some(file.to_string())))
         .register_fn("SendYmodem", |f: &mut FileTransfer| f.0.send_uploads("Ymodem"))
         .register_fn("SendKermit", |f: &mut FileTransfer| f.0.send_uploads("Kermit"))
+        .register_fn("SendScp", |f: &mut FileTransfer, file: &str| f.0.transfer("Scp", true, Some(file.to_string())))
         .register_fn("ReceiveXmodem", |f: &mut FileTransfer, name: &str| f.0.receive_xmodem(name))
         .register_fn("ReceiveYmodem", |f: &mut FileTransfer| f.0.transfer("Ymodem", false, None))
-        .register_fn("ReceiveKermit", |f: &mut FileTransfer| f.0.transfer("Kermit", false, None));
+        .register_fn("ReceiveKermit", |f: &mut FileTransfer| f.0.transfer("Kermit", false, None))
+        .register_fn("ReceiveScp", |f: &mut FileTransfer, remote: &str| f.0.transfer("Scp", false, Some(remote.to_string())));
 
     let arg = |a: &mut Arguments, i: i64| match usize::try_from(i).ok().and_then(|i| a.0.args.get(i)) {
         Some(arg) => Ok(arg.clone()),
@@ -642,8 +1078,9 @@ pub(crate) fn call(s: &S, tab: TabKey, name: &str, a: &[Value]) -> Res<Value> {
     };
     let rect = || (number(0) as i64, number(1) as i64, number(2) as i64, number(3) as i64);
     let set = !a.is_empty();
-    let (mut screen, mut session) = (Screen(s.clone(), tab), Session(s.clone(), tab));
+    let (mut screen, mut session, mut tab_obj) = (Screen(s.clone(), tab), Session(s.clone(), tab), Tab(s.clone(), tab));
     let mut dialog = Dialog(s.clone());
+    let mut global_cfg = GlobalConfig(s.clone());
     let config = |i: usize| Config(s.clone(), number(i) as usize);
     let flags = |change: fn(&mut Flags, bool), read: fn(&Flags) -> bool| -> Value {
         if set {
@@ -657,6 +1094,11 @@ pub(crate) fn call(s: &S, tab: TabKey, name: &str, a: &[Value]) -> Res<Value> {
     Ok(match name {
         "crt.ScriptFullName" => s.ctx.path.as_ref().map_or(String::new(), |p| p.to_string_lossy().into_owned()).into(),
         "crt.Version" => env!("CARGO_PKG_VERSION").into(),
+        "crt.ActivePrinter" if set => {
+            global_cfg.set("Active Printer", Opt::Text(text(0)))?;
+            global_cfg.save().map(none)?
+        }
+        "crt.ActivePrinter" => s.global_options()?.print_printer.into(),
         "crt.Sleep" => s.ctx.sleep(number(0) as i64).map(none)?,
         "crt.GetActiveTab" => tab_value(s.tab_at(Some(s.ctx.tabs()?.active))?),
         "crt.GetTab" => tab_value(s.tab_at(usize::try_from(number(0) as i64 - 1).ok())?),
@@ -669,17 +1111,29 @@ pub(crate) fn call(s: &S, tab: TabKey, name: &str, a: &[Value]) -> Res<Value> {
         }
         "crt.OpenSessionConfiguration" => s.open_config(None, Some(text(0)))?.1.into(),
         "crt.Quit" => s.ctx.ask(None, Request::Quit).map(none)?,
+        "Tab.Caption" if set => s.ctx.ask(tab, Request::SetCaption(text(0))).map(none)?,
         "Tab.Caption" => s.info(tab)?.0.into(),
+        "Tab.Index" => s.tab_details(tab)?.0.into(),
+        "Tab.Selected" => s.tab_details(tab)?.3.into(),
         "Tab.Activate" => s.ctx.ask(tab, Request::Activate).map(none)?,
+        "Tab.Close" => s.ctx.ask(tab, Request::Close).map(none)?,
+        "Tab.Clone" => tab_value(tab_obj.clone_tab()?.1),
+        "Tab.ConnectSftp" => tab_value(tab_obj.connect_sftp()?.1),
         "Window.Caption" => s.info(None)?.0.into(),
+        "Window.Active" => s.window_info()?.active.into(),
+        "Window.State" => s.window_info()?.state.into(),
+        "Window.Show" => s.ctx.ask(None, Request::WindowShow(number(0) as i64)).map(none)?,
         "Screen.Send" => screen.send(&text(0)).map(none)?,
+        "Screen.SendKeys" => screen.send_keys(&text(0)).map(none)?,
+        "Screen.SendSpecial" => screen.send_special(&text(0)).map(none)?,
         "Screen.WaitForString" => screen.wait(list(0), wait(1))?.is_some().into(),
         "Screen.WaitForStrings" => screen.wait(list(0), wait(1))?.map_or(0, |(i, _)| i + 1).into(),
         "Screen.ReadString" => screen.read(list(0), wait(1))?.into(),
         "Screen.WaitForCursor" => screen.wait_cursor(wait(0))?.into(),
+        "Screen.WaitForKey" => screen.wait_key(wait(0))?.into(),
         "Screen.Get" => screen.get(rect(), "")?.into(),
         "Screen.Get2" => screen.get(rect(), "\r\n")?.into(),
-        "Screen.Clear" => s.ctx.ask(tab, Request::Clear).map(none)?,
+        "Screen.Clear" => screen.clear(number(0) as i64).map(none)?,
         "Screen.CurrentRow" => s.ctx.screen(tab)?.row.into(),
         "Screen.CurrentColumn" => s.ctx.screen(tab)?.col.into(),
         "Screen.Rows" => s.ctx.screen(tab)?.rows.into(),
@@ -698,12 +1152,40 @@ pub(crate) fn call(s: &S, tab: TabKey, name: &str, a: &[Value]) -> Res<Value> {
         "Session.SetStatusText" => s.ctx.ask(tab, Request::Status(text(0))).map(none)?,
         "Session.Connected" => s.info(tab)?.1.into(),
         "Session.Config" => s.open_config(tab, None)?.1.into(),
+        "Session.Log" => session.log(flag(0), flag(1), flag(2), false).map(none)?,
+        "Session.LogUsingSessionOptions" => session.log(true, true, false, true).map(none)?,
+        "Session.LogFileName" if set => s.ctx.ask(tab, Request::SetLogFile(text(0))).map(none)?,
+        "Session.LogFileName" => s.session_info(tab)?.log_file.into(),
+        "Session.Logging" => s.session_info(tab)?.logging.into(),
+        "Session.Locked" => s.session_info(tab)?.locked.into(),
+        "Session.Lock" => session.lock(&text(0), flag(1), true)?.into(),
+        "Session.Unlock" => session.lock(&text(0), false, false)?.into(),
+        "Session.RemoteAddress" => s.session_info(tab)?.remote_address.into(),
+        "Session.RemotePort" => s.session_info(tab)?.remote_port.into(),
+        "Session.LocalAddress" => s.session_info(tab)?.local_address.into(),
+        "Session.Username" => s.session_info(tab)?.username.into(),
+        "Session.Path" => s.session_info(tab)?.path.into(),
         "Config.GetOption" => match config(0).get(&text(1))? {
             Opt::Text(t) => t.into(),
             Opt::Number(n) => n.into(),
         },
         "Config.SetOption" => config(0).set(&text(1), Opt::from_json(a.get(2))).map(none)?,
         "Config.Save" => config(0).save(a.get(1).and_then(Value::as_str)).map(none)?,
+        "GlobalConfig.GetOption" => match global_cfg.get(&text(0))? {
+            Opt::Text(t) => t.into(),
+            Opt::Number(n) => n.into(),
+        },
+        "GlobalConfig.SetOption" => global_cfg.set(&text(0), Opt::from_json(a.get(1))).map(none)?,
+        "GlobalConfig.Save" => global_cfg.save().map(none)?,
+        "CommandWindow.Text" if set => s.ctx.ask(None, Request::CommandWindow(CommandWindowOp::SetText(text(0)))).map(none)?,
+        "CommandWindow.Text" => s.cw_info()?.text.into(),
+        "CommandWindow.Visible" if set => s.ctx.ask(None, Request::CommandWindow(CommandWindowOp::SetVisible(flag(0)))).map(none)?,
+        "CommandWindow.Visible" => s.cw_info()?.visible.into(),
+        "CommandWindow.SendToAllSessions" if set => s.ctx.ask(None, Request::CommandWindow(CommandWindowOp::SetSendToAll(flag(0)))).map(none)?,
+        "CommandWindow.SendToAllSessions" => s.cw_info()?.send_to_all.into(),
+        "CommandWindow.SendCharactersImmediately" if set => s.ctx.ask(None, Request::CommandWindow(CommandWindowOp::SetSendCharsImmediately(flag(0)))).map(none)?,
+        "CommandWindow.SendCharactersImmediately" => s.cw_info()?.send_immediately.into(),
+        "CommandWindow.Send" => s.ctx.ask(None, Request::CommandWindow(CommandWindowOp::Send)).map(none)?,
         "Dialog.MessageBox" => dialog.message(&text(0), &text(1), number(2) as i64)?.into(),
         "Dialog.Prompt" => dialog.prompt(&text(0), &text(1), &text(2), flag(3))?.into(),
         "Dialog.FileOpenDialog" => dialog.file(&text(0), &text(2), &text(3), false)?.into(),
@@ -722,12 +1204,18 @@ pub(crate) fn call(s: &S, tab: TabKey, name: &str, a: &[Value]) -> Res<Value> {
             s.clear_uploads();
             Value::Null
         }
+        "FileTransfer.SendAscii" => s.ctx.transfer("ascii", true, Some(&text(0))).map(none)?,
+        "FileTransfer.SendBinary" => s.ctx.transfer("binary", true, Some(&text(0))).map(none)?,
+        "FileTransfer.ReceiveAscii" => s.ctx.transfer("ascii", false, Some(&text(0))).map(none)?,
+        "FileTransfer.SendZmodem" => s.send_uploads("Zmodem").map(none)?,
         "FileTransfer.SendXmodem" => s.transfer("Xmodem", true, Some(text(0))).map(none)?,
         "FileTransfer.SendYmodem" => s.send_uploads("Ymodem").map(none)?,
         "FileTransfer.SendKermit" => s.send_uploads("Kermit").map(none)?,
+        "FileTransfer.SendScp" => s.transfer("Scp", true, Some(text(0))).map(none)?,
         "FileTransfer.ReceiveXmodem" => s.receive_xmodem(&text(0)).map(none)?,
         "FileTransfer.ReceiveYmodem" => s.transfer("Ymodem", false, None).map(none)?,
         "FileTransfer.ReceiveKermit" => s.transfer("Kermit", false, None).map(none)?,
+        "FileTransfer.ReceiveScp" => s.transfer("Scp", false, Some(text(0))).map(none)?,
         _ => return s.fail(format!("OpenCRT has no crt member {name}")),
     })
 }
@@ -806,7 +1294,7 @@ mod tests {
             _ => panic!("expected a message box"),
         }
         let screen = |reply: Sender<ScreenInfo>| {
-            reply.send(ScreenInfo { text: "abcd\nefgh\nij".into(), rows: 3, cols: 4, row: 3, col: 1, selection: "mac".into() }).unwrap()
+            reply.send(ScreenInfo { text: "abcd\nefgh\nij".into(), rows: 3, cols: 4, row: 3, col: 1, selection: "mac".into(), key_presses: 0 }).unwrap()
         };
         match next(&s) {
             (Some(11), Request::Screen(reply)) => screen(reply),
@@ -885,5 +1373,120 @@ mod tests {
         assert_eq!(super::region("abc\nd", 4, (1, 2, 2, 4), "|"), "bc |   ");
         assert_eq!(super::region("abc", 3, (1, 3, 1, 9), ""), "c");
         assert_eq!(super::region("abc", 3, (1, 5, 1, 9), ""), "");
+    }
+
+    #[test]
+    fn send_keys_notation() {
+        assert_eq!(super::parse_send_keys("ls -la~"), b"ls -la\r");
+        assert_eq!(super::parse_send_keys("a{ENTER}{TAB}{ESC}{BS}"), b"a\r\t\x1b\x7f");
+        assert_eq!(super::parse_send_keys("^c%x+a"), b"\x03\x1bxA");
+        assert_eq!(super::parse_send_keys("{UP 2}{F1}{F5}{{}{}}"), b"\x1b[A\x1b[A\x1bOP\x1b[15~{}");
+        assert_eq!(super::parse_send_keys("{a 3}{~}{^}"), b"aaa~^");
+    }
+
+    #[test]
+    fn extended_crt_objects() {
+        use crate::rhaiscript::{CommandWindowInfo, CommandWindowOp, SessionInfo, WindowInfo};
+        let source = r#"
+            crt.Screen.SendKeys("show^c~");
+            crt.Screen.SendSpecial("SSH_BREAK");
+            crt.Screen.Clear(1);
+            let t = crt.GetScriptTab();
+            t.Caption = "core-r1";
+            let clone = t.Clone();
+            let sftp = t.ConnectSftp();
+            crt.Session.LogFileName = "out.log";
+            crt.Session.Log(true, true, false);
+            let info = `${t.Index}:${t.Selected}:${crt.Session.RemoteAddress}:${crt.Session.RemotePort}:${crt.Session.Username}:${crt.Session.Logging}`;
+            let gc = crt.GlobalConfiguration;
+            gc.SetOption("Scrollback", 50000);
+            gc.Save();
+            crt.CommandWindow.Text = "uptime";
+            crt.CommandWindow.Visible = true;
+            crt.CommandWindow.SendToAllSessions = true;
+            crt.CommandWindow.Send();
+            let w = crt.Window.State;
+            crt.Window.Show(3);
+            crt.Session.SetStatusText(`${info}:${gc.GetOption("Scrollback")}:${w}:${clone.Caption}:${sftp.Caption}`);
+            t.Close();
+        "#;
+        let s = Script::start("t", None, source.into(), vec![], vec![]);
+        assert!(matches!(next(&s), (None, Request::Send(b)) if b == b"show\x03\r"));
+        assert!(matches!(next(&s), (None, Request::SendSpecial(cmd)) if cmd == "SSH_BREAK"));
+        assert!(matches!(next(&s), (None, Request::Clear(true))));
+        assert!(matches!(next(&s), (None, Request::SetCaption(c)) if c == "core-r1"));
+        match next(&s) {
+            (None, Request::CloneTab(reply)) => reply.send(Some(21)).unwrap(),
+            _ => panic!("expected CloneTab"),
+        }
+        match next(&s) {
+            (None, Request::ConnectSftp(reply)) => reply.send(Some(22)).unwrap(),
+            _ => panic!("expected ConnectSftp"),
+        }
+        assert!(matches!(next(&s), (None, Request::SetLogFile(p)) if p == "out.log"));
+        match next(&s) {
+            (None, Request::Log { enable: true, append: true, raw: false, use_session_options: false, reply }) => reply.send(Ok(())).unwrap(),
+            _ => panic!("expected Log"),
+        }
+        // t.Index, t.Selected
+        for _ in 0..2 {
+            match next(&s) {
+                (None, Request::Tabs(reply)) => tabs(reply),
+                _ => panic!("expected Tabs"),
+            }
+        }
+        // RemoteAddress, RemotePort, Username, Logging
+        for _ in 0..4 {
+            match next(&s) {
+                (None, Request::SessionInfo(reply)) => reply
+                    .send(SessionInfo {
+                        remote_address: "10.0.0.1".into(),
+                        remote_port: 2222,
+                        username: "ops".into(),
+                        logging: true,
+                        ..Default::default()
+                    })
+                    .unwrap(),
+                _ => panic!("expected SessionInfo"),
+            }
+        }
+        // GlobalConfiguration: load on SetOption, Save
+        match next(&s) {
+            (None, Request::GlobalConfig(reply)) => reply.send(Box::new(crate::config::Options::default())).unwrap(),
+            _ => panic!("expected GlobalConfig"),
+        }
+        match next(&s) {
+            (None, Request::SaveGlobalConfig { options, reply }) => {
+                assert_eq!(options.scrollback, 50000);
+                reply.send(Ok(())).unwrap();
+            }
+            _ => panic!("expected SaveGlobalConfig"),
+        }
+        assert!(matches!(next(&s), (None, Request::CommandWindow(CommandWindowOp::SetText(t))) if t == "uptime"));
+        assert!(matches!(next(&s), (None, Request::CommandWindow(CommandWindowOp::SetVisible(true)))));
+        assert!(matches!(next(&s), (None, Request::CommandWindow(CommandWindowOp::SetSendToAll(true)))));
+        assert!(matches!(next(&s), (None, Request::CommandWindow(CommandWindowOp::Send))));
+        match next(&s) {
+            (None, Request::WindowInfo(reply)) => reply.send(WindowInfo { active: true, state: 1 }).unwrap(),
+            _ => panic!("expected WindowInfo"),
+        }
+        assert!(matches!(next(&s), (None, Request::WindowShow(3))));
+        // clone.Caption, sftp.Caption
+        for _ in 0..2 {
+            match next(&s) {
+                (_, Request::Tabs(reply)) => reply
+                    .send(Tabs {
+                        tabs: vec![(10, "core-r1".into(), true), (21, "clone1".into(), true), (22, "sftp1".into(), true)],
+                        active: 0,
+                        script: 0,
+                    })
+                    .unwrap(),
+                _ => panic!("expected Tabs for clone/sftp"),
+            }
+        }
+        assert!(matches!(next(&s), (None, Request::Status(t)) if t == "1:false:10.0.0.1:2222:ops:true:50000:1:clone1:sftp1"));
+        assert!(matches!(next(&s), (None, Request::Close)));
+        assert!(matches!(next(&s), (None, Request::Done(Ok(())))));
+        let _ = CommandWindowInfo::default();
     }
 }

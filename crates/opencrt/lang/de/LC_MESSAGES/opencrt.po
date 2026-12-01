@@ -3242,3 +3242,33 @@ msgstr "Passwort für {} auf {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Laden Sie die neue .flatpak-Datei von der Release-Seite herunter und installieren Sie sie mit flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH-Sitzungen)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Per SCP senden..."
+
+msgid "Receive SCP..."
+msgstr "Per SCP empfangen..."
+
+msgid "Python scripts"
+msgstr "Python-Skripte"
+
+msgid "Remote file path:"
+msgstr "Entfernter Dateipfad:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP erfordert eine verbundene SSH2-Sitzung."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "In diesem Tab läuft bereits eine SCP-Übertragung."
+
+msgid "SCP: sending..."
+msgstr "SCP: sendet..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: empfängt..."

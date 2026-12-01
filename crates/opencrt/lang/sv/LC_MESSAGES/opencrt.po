@@ -3242,3 +3242,33 @@ msgstr "Lösenord för {} på {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Ladda ned den nya .flatpak-filen från versionssidan och installera den med flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH-sessioner)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Skicka med SCP..."
+
+msgid "Receive SCP..."
+msgstr "Ta emot med SCP..."
+
+msgid "Python scripts"
+msgstr "Python-skript"
+
+msgid "Remote file path:"
+msgstr "Fjärrfilsökväg:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP kräver en ansluten SSH2-session."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "En SCP-överföring pågår redan i den här fliken."
+
+msgid "SCP: sending..."
+msgstr "SCP: skickar..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: tar emot..."

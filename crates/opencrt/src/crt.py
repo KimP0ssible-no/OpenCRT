@@ -74,6 +74,12 @@ class Screen(_Part):
     def Send(self, text, *ignored):
         _call(self._tab, "Screen.Send", text)
 
+    def SendKeys(self, keys):
+        _call(self._tab, "Screen.SendKeys", keys)
+
+    def SendSpecial(self, name):
+        _call(self._tab, "Screen.SendSpecial", name)
+
     def WaitForString(self, text, timeout=0, milliseconds=False):
         return _call(self._tab, "Screen.WaitForString", text, timeout, milliseconds)
 
@@ -86,14 +92,17 @@ class Screen(_Part):
     def WaitForCursor(self, timeout=0, milliseconds=False):
         return _call(self._tab, "Screen.WaitForCursor", timeout, milliseconds)
 
+    def WaitForKey(self, timeout=0, milliseconds=False):
+        return _call(self._tab, "Screen.WaitForKey", timeout, milliseconds)
+
     def Get(self, row1, col1, row2, col2):
         return _call(self._tab, "Screen.Get", row1, col1, row2, col2)
 
     def Get2(self, row1, col1, row2, col2):
         return _call(self._tab, "Screen.Get2", row1, col1, row2, col2)
 
-    def Clear(self):
-        _call(self._tab, "Screen.Clear")
+    def Clear(self, what=0):
+        _call(self._tab, "Screen.Clear", what)
 
     CurrentRow = _prop("Screen.CurrentRow")
     CurrentColumn = _prop("Screen.CurrentColumn")
@@ -117,6 +126,27 @@ class SessionConfiguration(_Part):
         _call(None, "Config.Save", self._tab, path)
 
 
+class GlobalConfiguration(_Part):
+    def GetOption(self, name):
+        return _call(None, "GlobalConfig.GetOption", name)
+
+    def SetOption(self, name, value):
+        _call(None, "GlobalConfig.SetOption", name, value)
+
+    def Save(self):
+        _call(None, "GlobalConfig.Save")
+
+
+class CommandWindow(_Part):
+    Text = _prop("CommandWindow.Text", True)
+    Visible = _prop("CommandWindow.Visible", True)
+    SendToAllSessions = _prop("CommandWindow.SendToAllSessions", True)
+    SendCharactersImmediately = _prop("CommandWindow.SendCharactersImmediately", True)
+
+    def Send(self):
+        _call(None, "CommandWindow.Send")
+
+
 class Session(_Part):
     def Connect(self, spec="", wait=True, quiet=False):
         _call(self._tab, "Session.Connect", spec, wait, quiet)
@@ -130,7 +160,27 @@ class Session(_Part):
     def SetStatusText(self, text):
         _call(self._tab, "Session.SetStatusText", text)
 
+    def Log(self, enable, append=False, raw=False):
+        _call(self._tab, "Session.Log", bool(enable), bool(append), bool(raw))
+
+    def LogUsingSessionOptions(self):
+        _call(self._tab, "Session.LogUsingSessionOptions")
+
+    def Lock(self, password="", hide=False):
+        return _call(self._tab, "Session.Lock", password, bool(hide))
+
+    def Unlock(self, password=""):
+        return _call(self._tab, "Session.Unlock", password)
+
     Connected = _prop("Session.Connected")
+    LogFileName = _prop("Session.LogFileName", True)
+    Logging = _prop("Session.Logging")
+    Locked = _prop("Session.Locked")
+    RemoteAddress = _prop("Session.RemoteAddress")
+    RemotePort = _prop("Session.RemotePort")
+    LocalAddress = _prop("Session.LocalAddress")
+    Username = _prop("Session.Username")
+    Path = _prop("Session.Path")
 
     @property
     def Config(self):
@@ -147,10 +197,21 @@ class Tab(_Part):
     def Session(self):
         return Session(self._tab)
 
-    Caption = _prop("Tab.Caption")
+    Caption = _prop("Tab.Caption", True)
+    Index = _prop("Tab.Index")
+    Selected = _prop("Tab.Selected")
 
     def Activate(self):
         _call(self._tab, "Tab.Activate")
+
+    def Close(self):
+        _call(self._tab, "Tab.Close")
+
+    def Clone(self):
+        return Tab(_call(self._tab, "Tab.Clone"))
+
+    def ConnectSftp(self):
+        return Tab(_call(self._tab, "Tab.ConnectSftp"))
 
 
 class Dialog(_Part):
@@ -174,6 +235,11 @@ class Clipboard(_Part):
 
 class Window(_Part):
     Caption = _prop("Window.Caption")
+    Active = _prop("Window.Active")
+    State = _prop("Window.State")
+
+    def Show(self, state):
+        _call(None, "Window.Show", state)
 
 
 class FileTransfer(_Part):
@@ -186,6 +252,18 @@ class FileTransfer(_Part):
     def ClearUploadList(self):
         _call(None, "FileTransfer.ClearUploadList")
 
+    def SendAscii(self, path):
+        _call(None, "FileTransfer.SendAscii", path)
+
+    def SendBinary(self, path):
+        _call(None, "FileTransfer.SendBinary", path)
+
+    def ReceiveAscii(self, path):
+        _call(None, "FileTransfer.ReceiveAscii", path)
+
+    def SendZmodem(self):
+        _call(None, "FileTransfer.SendZmodem")
+
     def SendXmodem(self, path):
         _call(None, "FileTransfer.SendXmodem", path)
 
@@ -195,6 +273,9 @@ class FileTransfer(_Part):
     def SendKermit(self):
         _call(None, "FileTransfer.SendKermit")
 
+    def SendScp(self, path):
+        _call(None, "FileTransfer.SendScp", path)
+
     def ReceiveXmodem(self, name):
         _call(None, "FileTransfer.ReceiveXmodem", name)
 
@@ -203,6 +284,9 @@ class FileTransfer(_Part):
 
     def ReceiveKermit(self):
         _call(None, "FileTransfer.ReceiveKermit")
+
+    def ReceiveScp(self, remote):
+        _call(None, "FileTransfer.ReceiveScp", remote)
 
 
 class Arguments(_Part):
@@ -233,10 +317,13 @@ class Crt(_Part):
         self.Clipboard = Clipboard()
         self.Window = Window()
         self.FileTransfer = FileTransfer()
+        self.GlobalConfiguration = GlobalConfiguration()
+        self.CommandWindow = CommandWindow()
         self.Arguments = Arguments(args)
 
     ScriptFullName = _prop("crt.ScriptFullName")
     Version = _prop("crt.Version")
+    ActivePrinter = _prop("crt.ActivePrinter", True)
 
     def Sleep(self, milliseconds):
         _call(None, "crt.Sleep", milliseconds)

@@ -3243,3 +3243,33 @@ msgstr "Parole lietotājam {} resursdatorā {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Lejupielādējiet jauno .flatpak no laidiena lapas un instalējiet to ar flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH sesijas)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Sūtīt ar SCP..."
+
+msgid "Receive SCP..."
+msgstr "Saņemt ar SCP..."
+
+msgid "Python scripts"
+msgstr "Python skripti"
+
+msgid "Remote file path:"
+msgstr "Attālinātā faila ceļš:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP nepieciešama savienota SSH2 sesija."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Šajā cilnē jau notiek SCP pārsūtīšana."
+
+msgid "SCP: sending..."
+msgstr "SCP: sūta..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: saņem..."

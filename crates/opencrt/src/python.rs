@@ -464,7 +464,7 @@ crt.Screen.Nope()
         }
         match next(&s) {
             (None, Request::Screen(reply)) => {
-                reply.send(ScreenInfo { text: String::new(), rows: 24, cols: 80, row: 1, col: 1, selection: " 00:1b:21:aa:bb:cc\n".into() }).unwrap()
+                reply.send(ScreenInfo { text: String::new(), rows: 24, cols: 80, row: 1, col: 1, selection: " 00:1b:21:aa:bb:cc\n".into(), key_presses: 0 }).unwrap()
             }
             _ => panic!("expected the screen"),
         }
@@ -548,6 +548,50 @@ crt.Screen.Nope()
         };
         assert!(answer(&s, 0).starts_with("native.py wants to load native code (ctypes)."));
         assert!(matches!(next(&s), (None, Request::Status(t)) if t == "1"));
+        assert!(matches!(next(&s), (None, Request::Done(Ok(())))));
+    }
+
+    #[test]
+    fn extended_crt_members_in_python() {
+        use crate::rhaiscript::{CommandWindowOp, SessionInfo, WindowInfo};
+        let source = r#"
+crt.Screen.SendKeys("ping{ENTER}")
+crt.Screen.SendSpecial("TN_BREAK")
+crt.GlobalConfiguration.SetOption("Scrollback", 25000)
+crt.GlobalConfiguration.Save()
+crt.CommandWindow.Text = "ver"
+crt.CommandWindow.Send()
+crt.GetScriptTab().Caption = "sw1"
+print("%s:%d:%d" % (crt.Session.RemoteAddress, crt.GlobalConfiguration.GetOption("Scrollback"), crt.Window.State))
+"#;
+        let Some(s) = run("ext", source, vec![]) else {
+            return;
+        };
+        assert!(matches!(next(&s), (None, Request::Send(b)) if b == b"ping\r"));
+        assert!(matches!(next(&s), (None, Request::SendSpecial(cmd)) if cmd == "TN_BREAK"));
+        match next(&s) {
+            (None, Request::GlobalConfig(reply)) => reply.send(Box::new(crate::config::Options::default())).unwrap(),
+            _ => panic!("expected GlobalConfig"),
+        }
+        match next(&s) {
+            (None, Request::SaveGlobalConfig { options, reply }) => {
+                assert_eq!(options.scrollback, 25000);
+                reply.send(Ok(())).unwrap();
+            }
+            _ => panic!("expected SaveGlobalConfig"),
+        }
+        assert!(matches!(next(&s), (None, Request::CommandWindow(CommandWindowOp::SetText(t))) if t == "ver"));
+        assert!(matches!(next(&s), (None, Request::CommandWindow(CommandWindowOp::Send))));
+        assert!(matches!(next(&s), (None, Request::SetCaption(c)) if c == "sw1"));
+        match next(&s) {
+            (None, Request::SessionInfo(reply)) => reply.send(SessionInfo { remote_address: "sw1.lan".into(), ..Default::default() }).unwrap(),
+            _ => panic!("expected SessionInfo"),
+        }
+        match next(&s) {
+            (None, Request::WindowInfo(reply)) => reply.send(WindowInfo { active: true, state: 3 }).unwrap(),
+            _ => panic!("expected WindowInfo"),
+        }
+        assert!(matches!(next(&s), (None, Request::Status(t)) if t == "sw1.lan:25000:3"));
         assert!(matches!(next(&s), (None, Request::Done(Ok(())))));
     }
 }

@@ -3241,3 +3241,33 @@ msgstr "{} 在 {} 上的密码："
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "请从发布页面下载新的 .flatpak，并用 flatpak install --user 安装。"
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP（SSH 会话）"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "通过 SCP 发送..."
+
+msgid "Receive SCP..."
+msgstr "通过 SCP 接收..."
+
+msgid "Python scripts"
+msgstr "Python 脚本"
+
+msgid "Remote file path:"
+msgstr "远程文件路径："
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP 需要已连接的 SSH2 会话。"
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "此标签页中已有正在进行的 SCP 传输。"
+
+msgid "SCP: sending..."
+msgstr "SCP：正在发送..."
+
+msgid "SCP: receiving..."
+msgstr "SCP：正在接收..."

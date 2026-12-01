@@ -191,4 +191,129 @@ Inter-|   Receive                                                |  Transmit
         // A router's CLI or a BSD box has no /proc/stat.
         assert_eq!(parse("% Invalid input detected at '^' marker.\n"), None);
     }
+
+    #[test]
+    fn watches_readings_and_handles_unsupported_hosts() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use russh::keys::PrivateKey;
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        use russh::server::{self, Auth, Msg, Session};
+        use russh::{Channel, ChannelId};
+
+        struct LoadServer {
+            reply: Vec<u8>,
+        }
+
+        impl server::Handler for LoadServer {
+            type Error = russh::Error;
+
+            async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: Channel<Msg>,
+                reply: server::ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
+                session.channel_success(id)
+            }
+
+            async fn exec_request(&mut self, id: ChannelId, _data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+                session.channel_success(id)?;
+                session.data(id, self.reply.clone())?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+        }
+
+        let start = |reply: Vec<u8>| -> u16 {
+            let key = PrivateKey::from(Ed25519Keypair::from_seed(&[12; 32]));
+            let config = Arc::new(server::Config {
+                keys: vec![key],
+                auth_rejection_time: Duration::ZERO,
+                auth_rejection_time_initial: Some(Duration::ZERO),
+                ..Default::default()
+            });
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    loop {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let config = config.clone();
+                        let reply = reply.clone();
+                        tokio::spawn(async move {
+                            if let Ok(session) = server::run_stream(config, stream, LoadServer { reply }).await {
+                                let _ = session.await;
+                            }
+                        });
+                    }
+                });
+            });
+            port
+        };
+
+        let open_link = |port: u16, kh: std::path::PathBuf| -> (ssh::SshHandle, ssh::Link) {
+            let creds = ssh::Credentials {
+                user: "u".into(),
+                password: Some("p".into()),
+                key_path: None,
+                key_passphrase: None,
+                jump: Vec::new(),
+                legacy: false,
+                forward_agent: false,
+                x11_display: None,
+                proxy: None,
+                compression: false,
+                saved: None,
+                cert_path: None,
+                accept_new_keys: false,
+            };
+            let mut h = ssh::connect("127.0.0.1".into(), port, creds, Some(kh), ssh::Pty::new("", 80, 24), Vec::new());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                assert!(Instant::now() < deadline, "shell connect timed out");
+                match h.try_recv() {
+                    Ok(ssh::SshEvent::UnknownHostKey(p)) => {
+                        let _ = p.reply.send(ssh::HostKeyDecision::AcceptOnce);
+                    }
+                    Ok(ssh::SshEvent::Session(link)) => return (h, link),
+                    Ok(ssh::SshEvent::Error(e)) => panic!("ssh failed: {e}"),
+                    Ok(_) => {}
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+
+        let kh = std::env::temp_dir().join(format!("opencrt-load-{}-kh", std::process::id()));
+        // 1. Linux host streaming two complete readings (3 `@@` delimiters) yields a Load.
+        let later = READING.replace("cpu  100 0 50 800 50", "cpu  200 0 100 950 50");
+        let stream = format!("@@\n{READING}@@\n{later}@@\n");
+        let (shell, link) = open_link(start(stream.into_bytes()), kh.clone());
+        let watcher = watch(link);
+        let load = watcher.loads.recv_timeout(Duration::from_secs(10)).expect("a Load reading");
+        assert_eq!((load.cpu, load.memory, load.disk), (50, 25, Some(76)));
+        drop(watcher);
+        drop(shell);
+
+        // 2. Non-Linux host returning garbage disconnects cleanly without emitting a Load.
+        let (shell, link) = open_link(start(b"@@\n% Invalid input\n@@\n".to_vec()), kh.clone());
+        let watcher = watch(link);
+        assert!(matches!(watcher.loads.recv_timeout(Duration::from_secs(10)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected)));
+        drop(shell);
+        let _ = std::fs::remove_file(kh);
+    }
 }

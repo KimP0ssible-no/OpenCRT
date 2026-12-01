@@ -3670,7 +3670,7 @@ component GlobalOptionsDialog inherits DialogFrame {
                     spacing: 12px;
                     FormLabel { text: @tr("Dropped files:"); }
                     ComboBox {
-                        model: [@tr("Ask each time"), @tr("Zmodem"), @tr("Xmodem"), @tr("Ymodem"), @tr("Kermit"), @tr("ASCII"), @tr("Binary"), @tr("SFTP (SSH sessions)")];
+                        model: [@tr("Ask each time"), @tr("Zmodem"), @tr("Xmodem"), @tr("Ymodem"), @tr("Kermit"), @tr("ASCII"), @tr("Binary"), @tr("SFTP (SSH sessions)"), @tr("SCP (SSH sessions)")];
                         current-index <=> root.drop-protocol;
                     }
                 }
@@ -4169,6 +4169,10 @@ component DropDialog inherits DialogFrame {
         if root.sftp: Button {
             text: @tr("SFTP");
             clicked => { root.answer("sftp"); }
+        }
+        if root.sftp: Button {
+            text: @tr("SCP");
+            clicked => { root.answer("scp"); }
         }
     }
     CheckBox {
@@ -5860,6 +5864,17 @@ export component MainWindow inherits Window {
                 title: @tr("Receive Kermit");
                 enabled: root.session-live;
                 activated => { root.menu("kermit-receive"); }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: @tr("Send SCP...");
+                enabled: root.session-live && root.ssh-active;
+                activated => { root.menu("scp-send"); }
+            }
+            MenuItem {
+                title: @tr("Receive SCP...");
+                enabled: root.session-live && root.ssh-active;
+                activated => { root.menu("scp-receive"); }
             }
         }
         Menu {

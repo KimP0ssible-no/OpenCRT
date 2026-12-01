@@ -3243,3 +3243,33 @@ msgstr "Parola pentru {} pe {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Descărcați noul .flatpak de pe pagina versiunii și instalați-l cu flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (sesiuni SSH)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Trimite prin SCP..."
+
+msgid "Receive SCP..."
+msgstr "Primește prin SCP..."
+
+msgid "Python scripts"
+msgstr "Scripturi Python"
+
+msgid "Remote file path:"
+msgstr "Calea fișierului la distanță:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP necesită o sesiune SSH2 conectată."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Un transfer SCP este deja în curs în această filă."
+
+msgid "SCP: sending..."
+msgstr "SCP: se trimite..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: se primește..."

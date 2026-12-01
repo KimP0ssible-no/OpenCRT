@@ -122,7 +122,7 @@ Automate the boring parts:
 - Run [Rhai](https://rhai.rs) scripts (`.rhai`, see Scripting below),
   SecureCRT Python scripts (`.py`) and simple `wait` / `send` / `sleep` /
   `timeout` scripts from Script > Run or as a session's logon script.
-- Script > Start Recording writes a Rhai script from what you type.
+- Script > Start Recording writes a Rhai or Python script from what you type.
   Passwords are asked for when it runs.
 - Scripts in the `scripts` folder of the settings folder (where Script > Run
   starts) go wherever Settings Sync takes your settings. A logon script in
@@ -404,7 +404,8 @@ with the shell).
 ocrt ssh me@router1                 # log in (host keys and passwords are asked for on the terminal)
 ocrt ssh -p 2222 me@web1 uptime     # run a command
 ocrt sftp me@web1                   # interactive SFTP (type help); -b file runs a batch, stopping at the first error
-ocrt cp me@web1:/var/log/syslog .   # copy a file either way
+ocrt cp me@web1:/var/log/syslog .   # copy a file either way (SFTP, falling back to SCP; -O forces SCP, -r copies folders)
+ocrt scp -r dir me@web1:/tmp/       # copy files or folders over SCP (same as ocrt cp -O)
 ocrt keygen -t ed25519              # create ~/.ssh/id_ed25519 and .pub
 ocrt pka me@web1                    # add your public key to the host's authorized_keys
 ```
@@ -477,14 +478,16 @@ if crt.Screen.WaitForString("#", 10) {
 
 | Object | Members |
 | --- | --- |
-| `crt` | `Screen`, `Session`, `Dialog`, `Clipboard`, `FileTransfer`, `Window`, `Arguments`, `ScriptFullName`, `Version`, `Sleep(ms)`, `GetScriptTab()`, `GetActiveTab()`, `GetTab(n)` (from 1), `GetTabCount()`, `GetLastError()` (0 when the last call worked), `GetLastErrorMessage()`, `ClearLastError()`, `OpenSessionConfiguration(session)`, `Quit()` |
-| `Screen` | `Send(text)`; `WaitForString(text[, timeout[, ms]])`, `WaitForStrings([a, b, ...][, timeout[, ms]])` (the number of the text seen, from 1; 0 on timeout), `ReadString(text or [a, b, ...][, timeout[, ms]])` (the output before it); `MatchIndex`, `Synchronous`, `IgnoreCase`, `IgnoreEscape` (waits skip escape sequences); `Get(row1, col1, row2, col2)`, `Get2(...)` (rows joined by CR LF), `CurrentRow`, `CurrentColumn`, `Rows`, `Columns`, `Selection` (the selected text), `WaitForCursor([timeout[, ms]])`, `Clear()` |
-| `Session` | `Connect(target)` (the script continues in the new tab), `ConnectInTab(target)` (returns the tab), `Disconnect()`, `Connected`, `SetStatusText(text)`, `Config` (the tab's saved session) |
-| Tab | `Screen`, `Session`, `Caption`, `Activate()` |
+| `crt` | `Screen`, `Session`, `Dialog`, `Clipboard`, `FileTransfer`, `Window`, `GlobalConfiguration`, `CommandWindow`, `Arguments`, `ScriptFullName`, `Version`, `ActivePrinter`, `Sleep(ms)`, `GetScriptTab()`, `GetActiveTab()`, `GetTab(n)` (from 1), `GetTabCount()`, `GetLastError()` (0 when the last call worked), `GetLastErrorMessage()`, `ClearLastError()`, `OpenSessionConfiguration(session)`, `Quit()` |
+| `Screen` | `Send(text)`, `SendKeys(keys)` (`~`, `{ENTER}`, `^c`, `%x`, `+x`, `{F1}`–`{F12}`, `{UP N}`, ...), `SendSpecial(name)` (`SSH_BREAK`, `TN_BREAK`, `MENU_CLEAR_SCREEN`, ...); `WaitForString(text[, timeout[, ms]])`, `WaitForStrings([a, b, ...][, timeout[, ms]])` (the number of the text seen, from 1; 0 on timeout), `ReadString(text or [a, b, ...][, timeout[, ms]])` (the output before it); `MatchIndex`, `Synchronous`, `IgnoreCase`, `IgnoreEscape` (waits skip escape sequences); `Get(row1, col1, row2, col2)`, `Get2(...)` (rows joined by CR LF), `CurrentRow`, `CurrentColumn`, `Rows`, `Columns`, `Selection` (the selected text), `WaitForCursor([timeout[, ms]])`, `WaitForKey([timeout[, ms]])`, `Clear([scrollback])` |
+| `Session` | `Connect(target[, wait[, quiet]])` (the script continues in the new tab), `ConnectInTab(target[, auth[, quiet]])` (returns the tab), `Disconnect()`, `Connected`, `SetStatusText(text)`, `Config` (the tab's saved session), `Log(enable[, append[, raw]])`, `LogUsingSessionOptions()`, `LogFileName`, `Logging`, `Lock(password[, hide])`, `Unlock(password)`, `Locked`, `RemoteAddress`, `RemotePort`, `LocalAddress`, `Username`, `Path` |
+| Tab | `Screen`, `Session`, `Caption` (readable and writable), `Index` (from 1), `Selected`, `Activate()`, `Close()`, `Clone()`, `ConnectSftp()` |
 | `Dialog` | `MessageBox(text[, title[, style]])`, `Prompt(text[, title[, default[, password]]])` ("" if cancelled), `FileOpenDialog(title[, button[, file[, filter]]])`, `FileSaveDialog(title[, file[, filter]])` |
 | `Clipboard` | `Text` |
-| `Window` | `Caption` |
-| `FileTransfer` | `DownloadFolder`, `AddToUploadList(file)` (a Zmodem upload of it starts when the host runs `rz`), `ClearUploadList()`, `SendYmodem()`, `SendKermit()` (the upload list's first file), `SendXmodem(file)`, `ReceiveXmodem(name)`, `ReceiveYmodem()`, `ReceiveKermit()` (into the download folder); each waits for the transfer to end |
+| `Window` | `Caption`, `Active`, `State` (1 normal, 2 minimised, 3 maximised), `Show(state)` |
+| `CommandWindow` | `Text`, `Visible`, `SendToAllSessions`, `SendCharactersImmediately`, `Send()` |
+| `GlobalConfiguration` | `GetOption(name)`, `SetOption(name, value)`, `Save()` |
+| `FileTransfer` | `DownloadFolder`, `AddToUploadList(file)` (a Zmodem upload of it starts when the host runs `rz`), `ClearUploadList()`, `SendAscii(file)`, `SendBinary(file)`, `ReceiveAscii(file)`, `SendZmodem()`, `SendYmodem()`, `SendKermit()` (the upload list's first file), `SendXmodem(file)`, `SendScp(file)`, `ReceiveXmodem(name)`, `ReceiveYmodem()`, `ReceiveKermit()`, `ReceiveScp(remote)` (into the download folder); each waits for the transfer to end |
 | Session configuration | `GetOption(name)`, `SetOption(name, value)`, `Save([session])` |
 | `Arguments` | `Count`, `GetArg(i)`, `Arguments[i]` |
 

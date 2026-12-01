@@ -1200,6 +1200,15 @@ mod tests {
         assert_eq!(found[0].2.as_deref(), Some(dir.join("IBMPlexMono-Bold.ttf").as_path()));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn finds_consolas_in_the_windows_fonts_folder() {
+        let dirs = font_dirs();
+        let files: Vec<usize> = dirs.iter().map(|d| std::fs::read_dir(d).map_or(0, |r| r.count())).collect();
+        let found: Vec<&str> = installed_fonts().iter().map(|f| f.0.as_str()).collect();
+        assert!(found.contains(&"Consolas"), "{dirs:?} has {files:?} files; fixed-width families found: {found:?}");
+    }
+
     #[test]
     fn the_built_in_font_is_always_there() {
         assert_eq!(available_fonts()[0], "IBM Plex Mono");

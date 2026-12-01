@@ -2895,4 +2895,34 @@ Private-MAC: 1febef3c18a829d267da5770eba445348a873a1de8779743afa2e7888d05824a\n"
         prompt.reply.send(None).unwrap();
         assert!(matches!(next_event(&mut wrong), SshEvent::Error(e) if e.contains("cancelled")));
     }
+
+    #[test]
+    fn run_on_executes_over_shared_link() {
+        let (port, _) = start_server(&[MethodKind::Password]);
+        let path = temp_known_hosts("run-on");
+
+        let mut handle = connect_with(port, &path, Some("p"));
+        accept_host_key_once(&mut handle);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let link = loop {
+            assert!(Instant::now() < deadline, "expected Session link");
+            match handle.try_recv() {
+                Ok(SshEvent::Session(link)) => break link,
+                Ok(SshEvent::Error(e)) => panic!("connect failed: {e}"),
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+
+        let out = run_on(link.clone(), "pwd").recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(out, "ran: pwd");
+
+        drop(handle);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while link.upgrade().is_some() {
+            assert!(Instant::now() < deadline, "link stayed alive after shell drop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(run_on(link, "pwd").recv_timeout(Duration::from_secs(5)).unwrap().is_err());
+    }
 }

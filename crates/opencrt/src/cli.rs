@@ -4,7 +4,8 @@
 //! ```text
 //! ocrt ssh    [-p port] [-l user] [-i key] [user@]host [command ...]
 //! ocrt sftp   [-p port] [-l user] [-i key] [-b batch-file] [user@]host
-//! ocrt cp     [-p port] [-l user] [-i key] source target   (one is [user@]host:path)
+//! ocrt cp     [-O] [-r] [-p port] [-l user] [-i key] source target   (one is [user@]host:path)
+//! ocrt scp    [-r] [-p port] [-l user] [-i key] source target        (alias for cp -O)
 //! ocrt keygen [-t type] [-f file] [-C comment] [-N passphrase]
 //! ocrt pka    [-p port] [-l user] [-i key] [-k public-key] [user@]host
 //! ```
@@ -15,14 +16,15 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::ssh::{self, AuthPrompt, Credentials, HostKeyDecision, HostKeyPrompt, Pty, SshEvent, SshHandle};
-use crate::{config, sftp};
+use crate::{config, scp, sftp};
 
 const USAGE: &str = "\
 usage: ocrt [/F settings-folder] COMMAND ...
   ssh    [-p port] [-l user] [-i key] [user@]host [command ...]   log in, or run a command
   sftp   [-p port] [-l user] [-i key] [-b batch-file] [user@]host  file transfer (type help)
-  cp     [-p port] [-l user] [-i key] source target                copy a file; one side is
-                                                                    [user@]host:path
+  cp     [-O] [-r] [-p port] [-l user] [-i key] source target      copy files (SFTP, or SCP with -O/-r
+                                                                    or fallback); one side is [user@]host:path
+  scp    [-r] [-p port] [-l user] [-i key] source target           copy files over SCP (same as cp -O)
   keygen [-t type] [-f file] [-C comment] [-N passphrase]          create a key pair; type is
          ed25519 (default), ecdsa, ecdsa384, ecdsa521, rsa, rsa2048, rsa4096, rsa8192
   pka    [-p port] [-l user] [-i key] [-k public-key] [user@]host  add your public key to the
@@ -41,8 +43,8 @@ struct Login {
 enum Command {
     Ssh(Login, String),
     Sftp(Login, Option<PathBuf>),
-    /// The SFTP commands that do the copy.
-    Copy(Login, Vec<String>),
+    /// Copy via SFTP (falling back to SCP if SFTP is unavailable) or directly via SCP (`-O` / `-r`).
+    Copy { login: Login, job: scp::Job, sftp_lines: Vec<String>, force_scp: bool },
     Keygen { kind: usize, file: Option<PathBuf>, comment: String, passphrase: Option<String> },
     Pka(Login, Option<PathBuf>),
 }
@@ -75,6 +77,7 @@ const KEY_NAMES: [(&str, usize); 10] = [
 fn parse(args: &[String]) -> Result<Command, String> {
     let (name, rest) = args.split_first().ok_or(USAGE)?;
     let mut options = std::collections::HashMap::new();
+    let mut flags = std::collections::HashSet::new();
     let mut plain: Vec<String> = Vec::new();
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
@@ -84,9 +87,13 @@ fn parse(args: &[String]) -> Result<Command, String> {
             continue;
         }
         match arg.as_str() {
-            "-p" | "-l" | "-i" | "-b" | "-t" | "-f" | "-C" | "-N" | "-k" => {
+            "-p" | "-P" | "-l" | "-i" | "-b" | "-t" | "-f" | "-C" | "-N" | "-k" => {
                 let value = rest.next().ok_or_else(|| format!("{arg} needs a value"))?;
-                options.insert(arg.clone(), value.clone());
+                let key = if arg == "-P" { "-p" } else { arg.as_str() };
+                options.insert(key.to_string(), value.clone());
+            }
+            "-O" | "-r" => {
+                flags.insert(arg.clone());
             }
             "-h" | "--help" => return Err(USAGE.into()),
             flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {flag}\n{USAGE}")),
@@ -114,20 +121,24 @@ fn parse(args: &[String]) -> Result<Command, String> {
         }
         "sftp" => Ok(Command::Sftp(one_host()?, option("-b").map(PathBuf::from))),
         "pka" => Ok(Command::Pka(one_host()?, option("-k").map(PathBuf::from))),
-        "cp" => {
+        "cp" | "scp" => {
             let [from, to] = plain.as_slice() else { return Err(format!("give a source and a target\n{USAGE}")) };
+            let recursive = flags.contains("-r");
+            let force_scp = name == "scp" || flags.contains("-O") || recursive;
             let line = |verb: &str, a: &str, b: &str| format!("{verb} \"{a}\" \"{b}\"");
             match (remote_spec(from), remote_spec(to)) {
                 (Some((target, path)), None) => {
                     // Into a folder: under the remote file's own name.
-                    let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                    let local = if Path::new(to).is_dir() { Path::new(to).join(name).display().to_string() } else { to.clone() };
-                    Ok(Command::Copy(login(&target)?, vec![line("get", &path, &local)]))
+                    let fname = path.rsplit('/').next().unwrap_or(&path).to_string();
+                    let local = if Path::new(to).is_dir() { Path::new(to).join(fname).display().to_string() } else { to.clone() };
+                    let job = scp::Job::Download { remote: path.clone(), local: PathBuf::from(to), recursive };
+                    Ok(Command::Copy { login: login(&target)?, job, sftp_lines: vec![line("get", &path, &local)], force_scp })
                 }
                 (None, Some((target, path))) => {
-                    let name = Path::new(from).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let remote = if path.is_empty() || path.ends_with('/') { format!("{path}{name}") } else { path };
-                    Ok(Command::Copy(login(&target)?, vec![line("put", from, &remote)]))
+                    let fname = Path::new(from).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let remote = if path.is_empty() || path.ends_with('/') { format!("{path}{fname}") } else { path.clone() };
+                    let job = scp::Job::Upload { files: vec![PathBuf::from(from)], remote: path, recursive };
+                    Ok(Command::Copy { login: login(&target)?, job, sftp_lines: vec![line("put", from, &remote)], force_scp })
                 }
                 _ => Err("one side of cp must be [user@]host:path and the other a local file".into()),
             }
@@ -179,12 +190,16 @@ fn credentials(login: &Login) -> Credentials {
 }
 
 fn run(command: Command) -> Result<(), String> {
+    run_with(command, config::known_hosts())
+}
+
+fn run_with(command: Command, known_hosts: Option<PathBuf>) -> Result<(), String> {
     let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
     let pty = |command: &str| Pty::new("", cols.into(), rows.into()).with_command(command);
     let here = std::env::current_dir().map_err(|e| e.to_string())?;
     match command {
         Command::Ssh(login, command) => {
-            let handle = ssh::connect(login.host.clone(), login.port, credentials(&login), config::known_hosts(), pty(&command), Vec::new());
+            let handle = ssh::connect(login.host.clone(), login.port, credentials(&login), known_hosts, pty(&command), Vec::new());
             drive(handle, true, true)
         }
         Command::Sftp(login, batch) => {
@@ -196,19 +211,22 @@ fn run(command: Command) -> Result<(), String> {
                 None => sftp::Commands::Typed(Some(here)),
             };
             let typing = matches!(commands, sftp::Commands::Typed(_));
-            let handle = sftp::connect_with(login.host.clone(), login.port, credentials(&login), config::known_hosts(), commands);
+            let handle = sftp::connect_with(login.host.clone(), login.port, credentials(&login), known_hosts, commands);
             drive(handle, typing, true)
         }
-        Command::Copy(login, lines) => {
-            let commands = sftp::Commands::Batch(lines, here);
-            let handle = sftp::connect_with(login.host.clone(), login.port, credentials(&login), config::known_hosts(), commands);
+        Command::Copy { login, job, sftp_lines, force_scp } => {
+            let handle = if force_scp {
+                scp::connect(login.host.clone(), login.port, credentials(&login), known_hosts, job)
+            } else {
+                scp::connect_auto(login.host.clone(), login.port, credentials(&login), known_hosts, job, sftp_lines, here)
+            };
             drive(handle, false, false)
         }
         Command::Pka(login, key) => {
             let key = key.or_else(default_public_key).ok_or("no public key found; give one with -k")?;
             let line = std::fs::read_to_string(&key).map_err(|e| format!("cannot read {}: {e}", key.display()))?;
             let command = ssh::authorize_command(&line).ok_or_else(|| format!("{} is not an OpenSSH public key", key.display()))?;
-            let handle = ssh::connect(login.host.clone(), login.port, credentials(&login), config::known_hosts(), pty(&command), Vec::new());
+            let handle = ssh::connect(login.host.clone(), login.port, credentials(&login), known_hosts, pty(&command), Vec::new());
             drive(handle, false, true)
         }
         Command::Keygen { kind, file, comment, passphrase } => {
@@ -425,9 +443,32 @@ mod tests {
         assert_eq!(parse(&args("sftp -b jobs.txt me@h")), Ok(Command::Sftp(login("me", "h", 22), Some("jobs.txt".into()))));
         assert_eq!(
             parse(&args("cp me@h:/var/log/syslog out.txt")),
-            Ok(Command::Copy(login("me", "h", 22), vec![r#"get "/var/log/syslog" "out.txt""#.into()]))
+            Ok(Command::Copy {
+                login: login("me", "h", 22),
+                job: scp::Job::Download { remote: "/var/log/syslog".into(), local: "out.txt".into(), recursive: false },
+                sftp_lines: vec![r#"get "/var/log/syslog" "out.txt""#.into()],
+                force_scp: false,
+            })
         );
-        assert_eq!(parse(&args("cp a.cfg me@h:conf/")), Ok(Command::Copy(login("me", "h", 22), vec![r#"put "a.cfg" "conf/a.cfg""#.into()])));
+        assert_eq!(
+            parse(&args("cp a.cfg me@h:conf/")),
+            Ok(Command::Copy {
+                login: login("me", "h", 22),
+                job: scp::Job::Upload { files: vec!["a.cfg".into()], remote: "conf/".into(), recursive: false },
+                sftp_lines: vec![r#"put "a.cfg" "conf/a.cfg""#.into()],
+                force_scp: false,
+            })
+        );
+        assert_eq!(
+            parse(&args("scp -r -P 2222 dir me@h:/tmp/")),
+            Ok(Command::Copy {
+                login: login("me", "h", 2222),
+                job: scp::Job::Upload { files: vec!["dir".into()], remote: "/tmp/".into(), recursive: true },
+                sftp_lines: vec![r#"put "dir" "/tmp/dir""#.into()],
+                force_scp: true,
+            })
+        );
+        assert!(matches!(parse(&args("cp -O me@h:a.txt .")), Ok(Command::Copy { force_scp: true, .. })));
         assert!(parse(&args("cp a b")).is_err());
         assert!(matches!(parse(&args("keygen -t ecdsa384 -C x")), Ok(Command::Keygen { kind: 2, .. })));
         assert!(parse(&args("keygen -t dsa")).unwrap_err().contains("unknown key type"));
@@ -444,5 +485,162 @@ mod tests {
         }
         assert_eq!(remote_spec("./a:b"), None);
         assert_eq!(remote_spec("plain.txt"), None);
+    }
+
+    #[test]
+    fn runs_ssh_sftp_cp_scp_and_pka_against_ssh_server() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use russh::keys::{self, PrivateKey};
+        use russh::keys::ssh_key::private::Ed25519Keypair;
+        use russh::server::{self, Auth, Msg, Session};
+        use russh::{Channel, ChannelId};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct CliServer {
+            files: crate::memfs::Files,
+            ran: Arc<Mutex<Vec<String>>>,
+            channels: HashMap<ChannelId, Channel<Msg>>,
+        }
+
+        impl server::Handler for CliServer {
+            type Error = russh::Error;
+
+            async fn auth_publickey(&mut self, _: &str, _: server::VerifiedPublicKey<'_>) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: Channel<Msg>,
+                reply: server::ChannelOpenHandle,
+                _session: &mut Session,
+            ) -> Result<(), Self::Error> {
+                self.channels.insert(channel.id(), channel);
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> Result<(), Self::Error> {
+                if let (Some(channel), "sftp") = (self.channels.remove(&id), name) {
+                    session.channel_success(id)?;
+                    let fs = crate::memfs::MemFs::new(self.files.clone());
+                    tokio::spawn(russh_sftp::server::run(channel.into_stream(), fs));
+                    return Ok(());
+                }
+                self.channels.remove(&id);
+                session.channel_failure(id)
+            }
+
+            async fn exec_request(&mut self, id: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
+                let cmd = String::from_utf8_lossy(data).into_owned();
+                self.ran.lock().unwrap().push(cmd.clone());
+                if cmd.starts_with("scp -f ") {
+                    let Some(channel) = self.channels.remove(&id) else {
+                        return session.channel_failure(id);
+                    };
+                    session.channel_success(id)?;
+                    let payload = self.files.lock().unwrap().get("/home/up.txt").cloned().unwrap_or_default();
+                    tokio::spawn(async move {
+                        let mut stream = channel.into_stream();
+                        let mut ack = [0u8; 1];
+                        if stream.read_exact(&mut ack).await.is_ok() {
+                            let hdr = format!("C0644 {} up.txt\n", payload.len());
+                            let _ = stream.write_all(hdr.as_bytes()).await;
+                            let _ = stream.read_exact(&mut ack).await;
+                            let _ = stream.write_all(&payload).await;
+                            let _ = stream.write_all(&[0]).await;
+                            let _ = stream.read_exact(&mut ack).await;
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                    return Ok(());
+                }
+                self.channels.remove(&id);
+                session.channel_success(id)?;
+                let reply = if cmd.contains("authorized_keys") { b"added\n".as_slice() } else { b"ok\n".as_slice() };
+                session.data(id, reply.to_vec())?;
+                session.exit_status_request(id, 0)?;
+                session.eof(id)?;
+                session.close(id)
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("opencrt-cli-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&[13; 32]));
+        let host_pub = host_key.public_key().clone();
+        let files: crate::memfs::Files = Default::default();
+        let ran: Arc<Mutex<Vec<String>>> = Default::default();
+        let config = Arc::new(server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let (srv_files, srv_ran) = (files.clone(), ran.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let handler = CliServer { files: srv_files.clone(), ran: srv_ran.clone(), channels: HashMap::new() };
+                    let config = config.clone();
+                    tokio::spawn(async move {
+                        if let Ok(session) = server::run_stream(config, stream, handler).await {
+                            let _ = session.await;
+                        }
+                    });
+                }
+            });
+        });
+
+        // Pre-populate known_hosts and generate an unencrypted Ed25519 key pair.
+        let kh = tmp.join("known_hosts");
+        keys::known_hosts::learn_known_hosts_path("127.0.0.1", port, &host_pub, &kh).unwrap();
+        let key_path = tmp.join("id_test");
+        let pub_path = tmp.join("id_test.pub");
+        let key_s = key_path.to_string_lossy().into_owned();
+        let pub_s = pub_path.to_string_lossy().into_owned();
+        let port_s = port.to_string();
+
+        // 1. `ocrt keygen`
+        run_with(parse(&["keygen", "-t", "ed25519", "-f", &key_s, "-N", "", "-C", "cli@test"].map(String::from)).unwrap(), Some(kh.clone())).unwrap();
+        assert!(key_path.is_file() && pub_path.is_file());
+
+        // 2. `ocrt ssh` running a command
+        run_with(parse(&["ssh", "-p", &port_s, "-i", &key_s, "u@127.0.0.1", "uname", "-a"].map(String::from)).unwrap(), Some(kh.clone())).unwrap();
+        assert!(ran.lock().unwrap().iter().any(|c| c == "uname -a"));
+
+        // 3. `ocrt cp` uploading via SFTP
+        let src = tmp.join("local.txt");
+        std::fs::write(&src, b"cli payload").unwrap();
+        run_with(parse(&["cp", "-p", &port_s, "-i", &key_s, &src.to_string_lossy(), "u@127.0.0.1:up.txt"].map(String::from)).unwrap(), Some(kh.clone())).unwrap();
+        assert_eq!(files.lock().unwrap().get("/home/up.txt").map(Vec::as_slice), Some(&b"cli payload"[..]));
+
+        // 4. `ocrt scp` downloading via SCP
+        let dst = tmp.join("from-scp.txt");
+        run_with(parse(&["scp", "-P", &port_s, "-i", &key_s, "u@127.0.0.1:up.txt", &dst.to_string_lossy()].map(String::from)).unwrap(), Some(kh.clone())).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"cli payload");
+
+        // 5. `ocrt sftp -b` batch download
+        let batch = tmp.join("jobs.sftp");
+        let batch_out = tmp.join("from-sftp.txt");
+        std::fs::write(&batch, format!("get \"up.txt\" \"{}\"\n", batch_out.display())).unwrap();
+        run_with(parse(&["sftp", "-p", &port_s, "-i", &key_s, "-b", &batch.to_string_lossy(), "u@127.0.0.1"].map(String::from)).unwrap(), Some(kh.clone())).unwrap();
+        assert_eq!(std::fs::read(&batch_out).unwrap(), b"cli payload");
+
+        // 6. `ocrt pka` uploading public key
+        run_with(parse(&["pka", "-p", &port_s, "-i", &key_s, "-k", &pub_s, "u@127.0.0.1"].map(String::from)).unwrap(), Some(kh)).unwrap();
+        assert!(ran.lock().unwrap().iter().any(|c| c.contains("authorized_keys") && c.contains("ssh-ed25519 ")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

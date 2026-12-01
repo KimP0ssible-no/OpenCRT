@@ -3242,3 +3242,33 @@ msgstr "Jelszó (felhasználó: {}, gazdagép: {}):"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Töltse le az új .flatpak fájlt a kiadási oldalról, és telepítse a flatpak install --user paranccsal."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH-munkamenetek)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Küldés SCP-vel..."
+
+msgid "Receive SCP..."
+msgstr "Fogadás SCP-vel..."
+
+msgid "Python scripts"
+msgstr "Python-szkriptek"
+
+msgid "Remote file path:"
+msgstr "Távoli fájl elérési útja:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "Az SCP-hez csatlakoztatott SSH2-munkamenet szükséges."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Ezen a lapon már fut egy SCP-átvitel."
+
+msgid "SCP: sending..."
+msgstr "SCP: küldés..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: fogadás..."

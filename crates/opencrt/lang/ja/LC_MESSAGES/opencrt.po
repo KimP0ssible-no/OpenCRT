@@ -3241,3 +3241,33 @@ msgstr "{} のパスワード（ホスト {}）:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "リリースページから新しい .flatpak をダウンロードし、flatpak install --user でインストールしてください。"
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH セッション)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "SCP で送信..."
+
+msgid "Receive SCP..."
+msgstr "SCP で受信..."
+
+msgid "Python scripts"
+msgstr "Python スクリプト"
+
+msgid "Remote file path:"
+msgstr "リモートファイルパス:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP には接続済みの SSH2 セッションが必要です。"
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "このタブではすでに SCP 転送が実行中です。"
+
+msgid "SCP: sending..."
+msgstr "SCP: 送信中..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: 受信中..."

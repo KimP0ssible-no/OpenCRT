@@ -3242,3 +3242,33 @@ msgstr "Парола за {} на {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Изтеглете новия .flatpak от страницата на изданието и го инсталирайте с flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH сесии)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Изпращане по SCP..."
+
+msgid "Receive SCP..."
+msgstr "Получаване по SCP..."
+
+msgid "Python scripts"
+msgstr "Python скриптове"
+
+msgid "Remote file path:"
+msgstr "Отдалечен път до файл:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP изисква свързана SSH2 сесия."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "В този раздел вече тече SCP трансфер."
+
+msgid "SCP: sending..."
+msgstr "SCP: изпращане..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: получаване..."

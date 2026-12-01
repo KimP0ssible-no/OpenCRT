@@ -3243,3 +3243,33 @@ msgstr "Slaptažodis ({}, serveris {}):"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Atsisiųskite naują .flatpak iš laidos puslapio ir įdiekite jį komanda flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH seansai)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Siųsti per SCP..."
+
+msgid "Receive SCP..."
+msgstr "Gauti per SCP..."
+
+msgid "Python scripts"
+msgstr "Python scenarijai"
+
+msgid "Remote file path:"
+msgstr "Nuotolinio failo kelias:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP reikalauja prijungto SSH2 seanso."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Šioje kortelėje jau vyksta SCP perdavimas."
+
+msgid "SCP: sending..."
+msgstr "SCP: siunčiama..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: gaunama..."

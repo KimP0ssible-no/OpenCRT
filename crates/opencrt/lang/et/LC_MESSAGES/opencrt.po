@@ -3242,3 +3242,33 @@ msgstr "Kasutaja {} parool hostis {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Laadige uus .flatpak väljalaskelehelt alla ja paigaldage see käsuga flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH-seansid)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Saada SCP-ga..."
+
+msgid "Receive SCP..."
+msgstr "Võta vastu SCP-ga..."
+
+msgid "Python scripts"
+msgstr "Pythoni skriptid"
+
+msgid "Remote file path:"
+msgstr "Kaugfaili tee:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP nõuab ühendatud SSH2-seanssi."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Selles sakis juba toimub SCP-ülekanne."
+
+msgid "SCP: sending..."
+msgstr "SCP: saatmine..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: vastuvõtmine..."

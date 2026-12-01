@@ -3241,3 +3241,33 @@ msgstr "{}의 암호(호스트 {}):"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "릴리스 페이지에서 새 .flatpak을 다운로드하여 flatpak install --user로 설치하십시오."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH 세션)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "SCP로 보내기..."
+
+msgid "Receive SCP..."
+msgstr "SCP로 받기..."
+
+msgid "Python scripts"
+msgstr "Python 스크립트"
+
+msgid "Remote file path:"
+msgstr "원격 파일 경로:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP에는 연결된 SSH2 세션이 필요합니다."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "이 탭에서 SCP 전송이 이미 실행 중입니다."
+
+msgid "SCP: sending..."
+msgstr "SCP: 보내는 중..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: 받는 중..."

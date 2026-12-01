@@ -3243,3 +3243,33 @@ msgstr "Heslo pre {} na {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Stiahnite nový .flatpak zo stránky vydania a nainštalujte ho príkazom flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (relácie SSH)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Odoslať cez SCP..."
+
+msgid "Receive SCP..."
+msgstr "Prijať cez SCP..."
+
+msgid "Python scripts"
+msgstr "Skripty Python"
+
+msgid "Remote file path:"
+msgstr "Cesta k vzdialenému súboru:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP vyžaduje pripojenú reláciu SSH2."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Na tejto karte už prebieha prenos SCP."
+
+msgid "SCP: sending..."
+msgstr "SCP: odosielanie..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: prijímanie..."

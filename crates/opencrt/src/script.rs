@@ -145,10 +145,17 @@ enum Escape {
     OscEsc,
 }
 
-/// Script > Start Recording: a Rhai script in which each line typed becomes
-/// `wait_for(prompt)` (the host text in front of the cursor when typing
-/// began) and `send(line)`. Lines typed at a password or passphrase prompt
-/// are not recorded: the script asks for them when it runs.
+/// One recorded action, rendered as Rhai or Python on finish.
+enum Recorded {
+    Wait(Vec<u8>),
+    Send(Vec<u8>),
+    Password(Vec<u8>),
+}
+
+/// Script > Start Recording: a Rhai or Python script in which each line typed
+/// becomes a wait for the host text in front of the cursor when typing began
+/// and a send of the line. Lines typed at a password or passphrase prompt are
+/// not recorded: the script asks for them when it runs.
 #[derive(Default)]
 pub struct Recorder {
     /// Plain host text since the last newline, control byte or escape
@@ -158,7 +165,7 @@ pub struct Recorder {
     /// `line` when typing of the current input began.
     prompt: Option<Vec<u8>>,
     typed: Vec<u8>,
-    script: String,
+    steps: Vec<Recorded>,
 }
 
 /// A Rhai string literal for `bytes`; control characters (function keys'
@@ -216,18 +223,17 @@ impl Recorder {
                 b'\r' => {
                     let prompt = String::from_utf8_lossy(prompt).into_owned();
                     if !prompt.trim().is_empty() {
-                        self.script += &format!("wait_for({});\n", quote(prompt.as_bytes()));
+                        self.steps.push(Recorded::Wait(prompt.as_bytes().to_vec()));
                     }
                     let lower = prompt.to_lowercase();
                     if lower.contains("password") || lower.contains("passphrase") {
-                        self.script += &format!("send(password({}) + \"\\r\");\n", quote(prompt.trim().as_bytes()));
+                        self.steps.push(Recorded::Password(prompt.trim().as_bytes().to_vec()));
                         self.typed.clear();
                         self.prompt = None;
                         continue;
                     }
                     self.typed.push(b'\r');
-                    self.script += &format!("send({});\n", quote(&self.typed));
-                    self.typed.clear();
+                    self.steps.push(Recorded::Send(std::mem::take(&mut self.typed)));
                     self.prompt = None;
                 }
                 0x7f | 0x08 => {
@@ -243,12 +249,39 @@ impl Recorder {
         }
     }
 
-    /// The recorded script; text typed without a final Enter is sent as is.
-    pub fn finish(mut self) -> String {
+    fn into_steps(mut self) -> Vec<Recorded> {
         if !self.typed.is_empty() {
-            self.script += &format!("send({});\n", quote(&self.typed));
+            self.steps.push(Recorded::Send(self.typed));
         }
-        format!("// Recorded by OpenCRT. Run with Script > Run.\n{}", self.script)
+        self.steps
+    }
+
+    /// The recorded script as Rhai; text typed without a final Enter is sent as is.
+    pub fn finish(self) -> String {
+        let mut out = String::from("// Recorded by OpenCRT. Run with Script > Run.\n");
+        for step in self.into_steps() {
+            match step {
+                Recorded::Wait(p) => out += &format!("wait_for({});\n", quote(&p)),
+                Recorded::Send(s) => out += &format!("send({});\n", quote(&s)),
+                Recorded::Password(p) => out += &format!("send(password({}) + \"\\r\");\n", quote(&p)),
+            }
+        }
+        out
+    }
+
+    /// The recorded script as a SecureCRT-compatible Python 3 script.
+    pub fn finish_python(self) -> String {
+        let mut out = String::from(
+            "# $language = \"Python3\"\n# $interface = \"1.0\"\n# Recorded by OpenCRT. Run with Script > Run.\n\ncrt.Screen.Synchronous = True\n",
+        );
+        for step in self.into_steps() {
+            match step {
+                Recorded::Wait(p) => out += &format!("crt.Screen.WaitForString({})\n", quote(&p)),
+                Recorded::Send(s) => out += &format!("crt.Screen.Send({})\n", quote(&s)),
+                Recorded::Password(p) => out += &format!("crt.Screen.Send(crt.Dialog.Prompt({}, \"Password\", \"\", True) + \"\\r\")\n", quote(&p)),
+            }
+        }
+        out
     }
 }
 
@@ -302,6 +335,59 @@ mod tests {
         run.output(b"a\\b\r\nuser@host:~$ ");
         assert!(matches!(next(), Request::Send(b) if b == b"\x1b[15~\x03exit"));
         assert!(matches!(next(), Request::Done(Ok(()))));
+    }
+
+    #[test]
+    fn python_recording_replays_against_the_same_output() {
+        let mut rec = Recorder::default();
+        rec.output(b"Welcome\r\nlogin: ");
+        rec.input(b"admii\x7fn\r");
+        rec.output(b"admin\r\nPassword: ");
+        rec.input(b"secret\r");
+        rec.output(b"\r\n\x1b]0;title\x07\x1b[1;32muser@host\x1b[0m:~$ ");
+        rec.input(b"echo \"a\\b\"\r");
+        rec.output(b"echo \"a\\b\"\r\na\\b\r\n\x1b[1;32muser@host\x1b[0m:~$ ");
+        rec.input(b"\x1b[15~\x03exit");
+        let script = rec.finish_python();
+        assert!(!script.contains("secret"));
+        assert!(script.starts_with("# $language = \"Python3\"\n# $interface = \"1.0\"\n"));
+        let steps: Vec<_> = script.lines().filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
+        assert_eq!(
+            steps,
+            [
+                r#"crt.Screen.Synchronous = True"#,
+                r#"crt.Screen.WaitForString("login: ")"#,
+                r#"crt.Screen.Send("admin\r")"#,
+                r#"crt.Screen.WaitForString("Password: ")"#,
+                r#"crt.Screen.Send(crt.Dialog.Prompt("Password:", "Password", "", True) + "\r")"#,
+                r#"crt.Screen.WaitForString(":~$ ")"#,
+                r#"crt.Screen.Send("echo \"a\\b\"\r")"#,
+                r#"crt.Screen.Send("\x1b[15~\x03exit")"#,
+            ]
+        );
+
+        let Some(python) = crate::python::program("") else {
+            return;
+        };
+        use crate::rhaiscript::Request;
+        let path = std::env::temp_dir().join(format!("opencrt-rec-{}.py", std::process::id()));
+        std::fs::write(&path, &script).unwrap();
+        let run = crate::python::start("rec", path.clone(), vec![], vec![], python, None);
+        let next = || run.requests.recv_timeout(std::time::Duration::from_secs(10)).expect("a request").1;
+        run.output(b"Welcome\r\nlogin: ");
+        assert!(matches!(next(), Request::Send(b) if b == b"admin\r"));
+        run.output(b"admin\r\nPassword: ");
+        match next() {
+            Request::Prompt { text, secret: true, reply, .. } if text == "Password:" => reply.send(Some("pw".into())).unwrap(),
+            _ => panic!("expected the password prompt"),
+        }
+        assert!(matches!(next(), Request::Send(b) if b == b"pw\r"));
+        run.output(b"\r\nuser@host:~$ ");
+        assert!(matches!(next(), Request::Send(b) if b == b"echo \"a\\b\"\r"));
+        run.output(b"a\\b\r\nuser@host:~$ ");
+        assert!(matches!(next(), Request::Send(b) if b == b"\x1b[15~\x03exit"));
+        assert!(matches!(next(), Request::Done(Ok(()))));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

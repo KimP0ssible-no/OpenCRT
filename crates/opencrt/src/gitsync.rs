@@ -114,8 +114,9 @@ pub fn git_installed() -> bool {
     git.test(&["--version"]).unwrap_or(false)
 }
 
-const NETWORK: Duration = Duration::from_secs(30);
-const LOCAL: Duration = Duration::from_secs(15);
+const NETWORK: Duration = Duration::from_secs(60);
+const LOCAL: Duration = Duration::from_secs(30);
+const FINISH_WAIT: Duration = Duration::from_secs(30);
 
 /// The local copy, and how to reach the repository.
 struct Git {
@@ -600,7 +601,7 @@ pub fn finish() {
     };
     let (done, wait) = mpsc::channel();
     if jobs.send(Job::Finish(done)).is_ok() {
-        let _ = wait.recv_timeout(NETWORK + LOCAL);
+        let _ = wait.recv_timeout(FINISH_WAIT);
     }
 }
 

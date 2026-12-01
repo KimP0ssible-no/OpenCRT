@@ -3242,3 +3242,33 @@ msgstr "Käyttäjän {} salasana isännässä {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Lataa uusi .flatpak julkaisusivulta ja asenna se komennolla flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH-istunnot)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Lähetä SCP:llä..."
+
+msgid "Receive SCP..."
+msgstr "Vastaanota SCP:llä..."
+
+msgid "Python scripts"
+msgstr "Python-skriptit"
+
+msgid "Remote file path:"
+msgstr "Etätiedoston polku:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP vaatii yhdistetyn SSH2-istunnon."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Tässä välilehdessä on jo SCP-siirto käynnissä."
+
+msgid "SCP: sending..."
+msgstr "SCP: lähetetään..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: vastaanotetaan..."

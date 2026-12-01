@@ -3245,3 +3245,33 @@ msgstr "Focal faire do {} ar {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Íoslódáil an .flatpak nua ón leathanach eisiúna agus suiteáil é le flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (seisiúin SSH)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Seol le SCP..."
+
+msgid "Receive SCP..."
+msgstr "Faigh le SCP..."
+
+msgid "Python scripts"
+msgstr "Scripteanna Python"
+
+msgid "Remote file path:"
+msgstr "Cosán comhaid iargúlta:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "Teastaíonn seisiún SSH2 ceangailte le haghaidh SCP."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Tá aistriú SCP ar siúl sa chluaisín seo cheana féin."
+
+msgid "SCP: sending..."
+msgstr "SCP: á sheoladh..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: á fháil..."

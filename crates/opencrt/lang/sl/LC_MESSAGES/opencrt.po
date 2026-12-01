@@ -3244,3 +3244,33 @@ msgstr "Geslo za {} na {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Prenesite novi .flatpak s strani izdaje in ga namestite z ukazom flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (seje SSH)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Pošlji prek SCP..."
+
+msgid "Receive SCP..."
+msgstr "Prejmi prek SCP..."
+
+msgid "Python scripts"
+msgstr "Skripti Python"
+
+msgid "Remote file path:"
+msgstr "Pot do oddaljene datoteke:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP zahteva povezano sejo SSH2."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "V tem zavihku že poteka prenos SCP."
+
+msgid "SCP: sending..."
+msgstr "SCP: pošiljanje..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: prejemanje..."

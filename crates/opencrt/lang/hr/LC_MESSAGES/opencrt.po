@@ -3243,3 +3243,33 @@ msgstr "Lozinka za {} na {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Preuzmite novi .flatpak sa stranice izdanja i instalirajte ga naredbom flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH sesije)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Pošalji putem SCP-a..."
+
+msgid "Receive SCP..."
+msgstr "Primi putem SCP-a..."
+
+msgid "Python scripts"
+msgstr "Python skripte"
+
+msgid "Remote file path:"
+msgstr "Putanja udaljene datoteke:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP zahtijeva povezanu SSH2 sesiju."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "SCP prijenos je već u tijeku u ovoj kartici."
+
+msgid "SCP: sending..."
+msgstr "SCP: slanje..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: primanje..."

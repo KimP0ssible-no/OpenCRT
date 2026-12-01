@@ -30,6 +30,7 @@ mod rdp;
 mod vnc;
 mod render;
 mod rhaiscript;
+mod scp;
 mod script;
 mod serial;
 mod sessions;

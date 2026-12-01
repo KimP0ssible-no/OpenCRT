@@ -59,18 +59,85 @@ pub enum Request {
     /// Pick a file to open (or to save as): (filter name, extensions) pairs;
     /// "" when cancelled.
     OpenFile { title: String, file: String, filters: Vec<(String, Vec<String>)>, save: bool, reply: Sender<String> },
-    /// Clear the screen (the host is not told).
-    Clear,
+    /// Clear the screen (`scrollback`: also clear scrollback history).
+    Clear(bool),
+    /// Named SecureCRT special command (e.g. `TN_BREAK`, `MENU_CLEAR_SCREEN`).
+    SendSpecial(String),
+    /// Rename the tab (`Tab.Caption = ...`).
+    SetCaption(String),
+    /// Close the tab (`Tab.Close()`).
+    Close,
+    /// Clone the tab (`Tab.Clone()`), returning the new tab's id.
+    CloneTab(Sender<Option<u64>>),
+    /// Open an SFTP tab on the tab's SSH connection (`Tab.ConnectSftp()`).
+    ConnectSftp(Sender<Option<u64>>),
+    /// Live metadata about a tab's session (`RemoteAddress`, `Logging`, ...).
+    SessionInfo(Sender<SessionInfo>),
+    /// Set the tab's log file path (`Session.LogFileName = ...`).
+    SetLogFile(String),
+    /// Start or stop logging on the tab (`Session.Log` / `LogUsingSessionOptions`).
+    Log { enable: bool, append: bool, raw: bool, use_session_options: bool, reply: Sender<Result<(), String>> },
+    /// Lock or unlock the tab (`Session.Lock` / `Session.Unlock`).
+    Lock { password: String, hide: bool, lock: bool, reply: Sender<bool> },
     /// A saved session's settings: by folder/name, "Default" for the Default
     /// Session, None for the tab's own; None when there is no such session.
     SessionConfig { path: Option<String>, reply: Sender<Option<Box<crate::config::Session>>> },
     /// Save `session` as the saved session `path` ("Default": the Default
     /// Session), creating it if needed.
     SaveSession { path: String, session: Box<crate::config::Session>, reply: Sender<Result<(), String>> },
+    /// Read the global configuration (`crt.GlobalConfiguration`).
+    GlobalConfig(Sender<Box<crate::config::Options>>),
+    /// Save updated global configuration.
+    SaveGlobalConfig { options: Box<crate::config::Options>, reply: Sender<Result<(), String>> },
+    /// Read or drive the Command Window (`crt.CommandWindow`).
+    CommandWindow(CommandWindowOp),
+    /// Query main window state (`crt.Window`).
+    WindowInfo(Sender<WindowInfo>),
+    /// Show/minimise/maximise the main window (`crt.Window.Show`).
+    WindowShow(i64),
     /// File > Exit.
     Quit,
     /// The script ended (the error, if it failed).
     Done(Result<(), String>),
+}
+
+/// Live metadata about a tab's session.
+#[derive(Default)]
+pub struct SessionInfo {
+    pub remote_address: String,
+    pub remote_port: u16,
+    pub local_address: String,
+    pub username: String,
+    pub path: String,
+    pub log_file: String,
+    pub logging: bool,
+    pub locked: bool,
+}
+
+/// Operations on the Command Window (`crt.CommandWindow`).
+pub enum CommandWindowOp {
+    Get(Sender<CommandWindowInfo>),
+    SetText(String),
+    SetVisible(bool),
+    SetSendToAll(bool),
+    SetSendCharsImmediately(bool),
+    Send,
+}
+
+/// Snapshot of the Command Window's state.
+#[derive(Default)]
+pub struct CommandWindowInfo {
+    pub text: String,
+    pub visible: bool,
+    pub send_to_all: bool,
+    pub send_immediately: bool,
+}
+
+/// Snapshot of the main window's state (`crt.Window`).
+#[derive(Default)]
+pub struct WindowInfo {
+    pub active: bool,
+    pub state: i64,
 }
 
 /// A tab's screen: one line per row, its size and the cursor (1-based).
@@ -82,6 +149,8 @@ pub struct ScreenInfo {
     pub col: usize,
     /// The text selected on it; empty for none.
     pub selection: String,
+    /// Number of user keystrokes sent to this tab (for `Screen.WaitForKey`).
+    pub key_presses: u64,
 }
 
 /// Every tab as (id, caption, connected), in order, and which are active and

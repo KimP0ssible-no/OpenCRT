@@ -69,29 +69,43 @@ async fn run(host: &str, port: u16, creds: &Credentials, known_hosts: Option<Pat
     run_on(&session, host, commands, io).await
 }
 
+/// Run SFTP batch commands on an already-opened SFTP subsystem channel.
+pub(crate) async fn run_batch_channel(
+    channel: russh::Channel<client::Msg>,
+    lines: &[String],
+    local: PathBuf,
+    io: &Io,
+) -> anyhow::Result<()> {
+    let sftp = SftpSession::new(channel.into_stream()).await?;
+    let _ = io.output.send(SshEvent::Connected);
+    let mut cli = Cli { remote: sftp.canonicalize(".").await?, local, sftp };
+    for line in lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        out(io, &format!("{PROMPT}{line}\n"));
+        let args = split_args(line);
+        if matches!(args.first().map(String::as_str), Some("exit" | "quit" | "bye")) {
+            break;
+        }
+        cli.run(&args, io).await.map_err(|e| anyhow!("{line}: {e:#}"))?;
+    }
+    let _ = cli.sftp.close().await;
+    Ok(())
+}
+
 async fn run_on(session: &client::Handle<ssh::SshHandler>, host: &str, commands: Commands, io: &mut Io) -> anyhow::Result<()> {
     let channel = session.channel_open_session().await?;
     channel.request_subsystem(true, "sftp").await?;
+    if let Commands::Batch(lines, dir) = commands {
+        return run_batch_channel(channel, &lines, dir, io).await;
+    }
     let sftp = SftpSession::new(channel.into_stream()).await?;
     let _ = io.output.send(SshEvent::Connected);
 
-    let local = match &commands {
-        Commands::Typed(Some(dir)) | Commands::Batch(_, dir) => dir.clone(),
+    let local = match commands {
+        Commands::Typed(Some(dir)) => dir,
         Commands::Typed(None) => std::env::home_dir().or_else(|| std::env::current_dir().ok()).unwrap_or_default(),
+        Commands::Batch(_, _) => unreachable!(),
     };
     let mut cli = Cli { remote: sftp.canonicalize(".").await?, local, sftp };
-    if let Commands::Batch(lines, _) = commands {
-        for line in lines.iter().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            out(io, &format!("{PROMPT}{line}\n"));
-            let args = split_args(line);
-            if matches!(args.first().map(String::as_str), Some("exit" | "quit" | "bye")) {
-                break;
-            }
-            cli.run(&args, io).await.map_err(|e| anyhow!("{line}: {e:#}"))?;
-        }
-        let _ = cli.sftp.close().await;
-        return Ok(());
-    }
     out(io, &format!("Connected to {host}. Type help for commands.\n"));
     out(io, &format!("Remote directory: {}\nLocal directory:  {}\n{PROMPT}", cli.remote, cli.local.display()));
 

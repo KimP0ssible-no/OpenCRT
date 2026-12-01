@@ -3242,3 +3242,33 @@ msgstr "Wachtwoord voor {} op {}:"
 
 msgid "Download the new .flatpak from the release page and install it with flatpak install --user."
 msgstr "Download de nieuwe .flatpak van de releasepagina en installeer die met flatpak install --user."
+
+msgid "SCP (SSH sessions)"
+msgstr "SCP (SSH-sessies)"
+
+msgid "SCP"
+msgstr "SCP"
+
+msgid "Send SCP..."
+msgstr "Verzenden via SCP..."
+
+msgid "Receive SCP..."
+msgstr "Ontvangen via SCP..."
+
+msgid "Python scripts"
+msgstr "Python-scripts"
+
+msgid "Remote file path:"
+msgstr "Extern bestandspad:"
+
+msgid "SCP requires a connected SSH2 session."
+msgstr "SCP vereist een verbonden SSH2-sessie."
+
+msgid "An SCP transfer is already running in this tab."
+msgstr "Er loopt al een SCP-overdracht op dit tabblad."
+
+msgid "SCP: sending..."
+msgstr "SCP: verzenden..."
+
+msgid "SCP: receiving..."
+msgstr "SCP: ontvangen..."

@@ -459,6 +459,10 @@ component SessionManagerPanel inherits Rectangle {
                                 title: row.folder ? @tr("Expand / Collapse") : @tr("Connect");
                                 activated => { root.activate(i); }
                             }
+                            if !row.folder: MenuItem {
+                                title: @tr("Connect in New Window");
+                                activated => { root.action("connect-new-window"); }
+                            }
                             if row.folder: MenuItem {
                                 title: @tr("Connect All");
                                 activated => { root.action("connect-all"); }
@@ -871,6 +875,7 @@ component SessionTab inherits Rectangle {
     in property <bool> locked;
     in property <int> group;
     in property <int> group-count: 1;
+    in property <bool> can-detach;
     callback select();
     callback close();
     callback action(string);
@@ -908,6 +913,15 @@ component SessionTab inherits Rectangle {
             MenuItem {
                 title: @tr("Clone Session");
                 activated => { root.action("clone"); }
+            }
+            MenuItem {
+                title: @tr("Clone in New Window");
+                activated => { root.action("clone-new-window"); }
+            }
+            MenuItem {
+                title: @tr("Send to New Window");
+                enabled: root.can-detach;
+                activated => { root.action("send-new-window"); }
             }
             if root.protocol == 0: MenuItem {
                 title: @tr("Connect SFTP Tab");
@@ -994,6 +1008,11 @@ component SessionTab inherits Rectangle {
             }
             mouse-cursor: self.dragged ? MouseCursor.grabbing : MouseCursor.default;
             clicked => { root.select(); }
+            double-clicked => {
+                if !self.dragged {
+                    root.action("double-click");
+                }
+            }
             moved => {
                 if self.dragged || abs(self.mouse-x - self.pressed-x) > 20px {
                     self.dragged = true;
@@ -1708,6 +1727,7 @@ component QuickConnectDialog inherits DialogFrame {
     in-out property <string> baud;
     in property <[string]> serial-ports;
     in-out property <bool> save-session;
+    in-out property <bool> open-in-tab: true;
     in property <string> error;
     callback connect();
     callback cancel();
@@ -1733,9 +1753,16 @@ component QuickConnectDialog inherits DialogFrame {
         submit => { root.connect(); }
         browse-key => { root.browse("qc-key"); }
     }
-    CheckBox {
-        text: @tr("Save session");
-        checked <=> root.save-session;
+    HorizontalLayout {
+        spacing: 16px;
+        CheckBox {
+            text: @tr("Open in a tab");
+            checked <=> root.open-in-tab;
+        }
+        CheckBox {
+            text: @tr("Save session");
+            checked <=> root.save-session;
+        }
     }
     if root.protocol == 0: Text {
         text: @tr("Passwords and passphrases are asked for when the server needs them.");
@@ -3265,6 +3292,7 @@ component GlobalOptionsDialog inherits DialogFrame {
     in-out property <string> global-key;
     in-out property <int> cursor-index;
     in-out property <int> bell-index;
+    in-out property <int> tab-double-click-index;
     in-out property <int> theme-index;
     in-out property <string> ui-font-size;
     in-out property <int> scheme-index;
@@ -3518,6 +3546,20 @@ component GlobalOptionsDialog inherits DialogFrame {
                         ComboBox {
                             model: [@tr("Flash the window"), @tr("Play a sound"), @tr("Off")];
                             current-index <=> root.bell-index;
+                        }
+                    }
+                    Row {
+                        FormLabel { text: @tr("Tab double-click:"); }
+                        ComboBox {
+                            model: [
+                                @tr("None"),
+                                @tr("Close tab"),
+                                @tr("Clone tab"),
+                                @tr("Clone tab in new window"),
+                                @tr("Send tab to new window"),
+                                @tr("Rename tab"),
+                            ];
+                            current-index <=> root.tab-double-click-index;
                         }
                     }
                 }
@@ -5333,6 +5375,7 @@ export component MainWindow inherits Window {
     in-out property <string> go-global-key;
     in-out property <int> go-cursor;
     in-out property <int> go-bell;
+    in-out property <int> go-tab-double-click;
     in-out property <int> go-theme;
     // The Language menu: Follow the system, English, then the built-in languages.
     in property <[string]> language-names;
@@ -5390,6 +5433,7 @@ export component MainWindow inherits Window {
     in-out property <string> qc-user;
     in-out property <string> qc-key;
     in-out property <bool> qc-save;
+    in-out property <bool> qc-open-in-tab: true;
     in-out property <int> qc-protocol;
     in-out property <string> qc-serial-port;
     in-out property <string> qc-baud;
@@ -5547,7 +5591,11 @@ export component MainWindow inherits Window {
             }
             MenuItem {
                 title: @tr("Connect in Tab...");
-                activated => { root.menu("quick-connect"); }
+                activated => { root.menu("connect-in-tab"); }
+            }
+            MenuItem {
+                title: @tr("New Window");
+                activated => { root.menu("new-window"); }
             }
             MenuItem {
                 title: @tr("Connect Local Shell");
@@ -5557,6 +5605,11 @@ export component MainWindow inherits Window {
                 title: @tr("Clone Session");
                 enabled: root.tabs.length > 0;
                 activated => { root.menu("clone"); }
+            }
+            MenuItem {
+                title: @tr("Clone in New Window");
+                enabled: root.tabs.length > 0;
+                activated => { root.menu("clone-new-window"); }
             }
             MenuSeparator { }
             MenuItem {
@@ -5984,6 +6037,11 @@ export component MainWindow inherits Window {
                 enabled: root.group-count > 1;
                 activated => { root.menu("merge-groups"); }
             }
+            MenuItem {
+                title: @tr("Send Tab to New Window");
+                enabled: root.tabs.length > 1;
+                activated => { root.menu("send-new-window"); }
+            }
             if root.tabs.length > 0: MenuSeparator { }
             // One entry per open tab.
             for tab[i] in root.tabs: MenuItem {
@@ -6378,6 +6436,7 @@ export component MainWindow inherits Window {
                             locked: tab.locked;
                             group: tab.group;
                             group-count: root.group-count;
+                            can-detach: root.tabs.length > 1;
                             select => { root.select-tab(i); }
                             close => { root.close-tab(i); }
                             action(name) => { root.tab-action(i, name); }
@@ -7074,6 +7133,7 @@ export component MainWindow inherits Window {
         user <=> root.qc-user;
         key-file <=> root.qc-key;
         save-session <=> root.qc-save;
+        open-in-tab <=> root.qc-open-in-tab;
         connect => { root.quick-connect(); }
         browse(field) => { root.browse(field); }
         cancel => {
@@ -7234,6 +7294,7 @@ export component MainWindow inherits Window {
         global-key <=> root.go-global-key;
         cursor-index <=> root.go-cursor;
         bell-index <=> root.go-bell;
+        tab-double-click-index <=> root.go-tab-double-click;
         theme-index <=> root.go-theme;
         ui-font-size <=> root.go-ui-font-size;
         scheme-index <=> root.go-scheme;

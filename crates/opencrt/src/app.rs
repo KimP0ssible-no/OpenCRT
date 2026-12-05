@@ -14,7 +14,7 @@ use slint::winit_030::winit::keyboard::{KeyCode, PhysicalKey};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel};
 
 use crate::tr;
-use crate::config::{self, Credential, FlowControl, Options, Parity, Protocol, RawMode, SerialLine, Session, SessionStore};
+use crate::config::{self, Credential, FlowControl, Options, Parity, Protocol, RawMode, SerialLine, Session, SessionStore, TabDoubleClick};
 use crate::forward::{Forward, ForwardKind};
 use crate::rdp::ToHelper;
 use crate::{kermit, local, python, rdp, rhaiscript, script, serial, sftp, telnet, tftp, update, vnc, xymodem, zmodem};
@@ -81,8 +81,10 @@ enum Deletion {
     Button(Commands, usize),
     /// A named Button Bar with its buttons.
     Bar(String),
-    /// Quit while sessions are connected.
+    /// Quit the whole application while sessions are connected.
     Exit,
+    /// Close one window while its sessions are connected.
+    CloseWindow,
     /// Close a connected tab.
     Tab(usize),
     /// Close these tabs (by id; some are connected).
@@ -1759,7 +1761,80 @@ struct Mouse {
 /// Slint reports one mouse-wheel notch as this many logical pixels.
 const WHEEL_NOTCH: f32 = 60.0;
 
-struct App {
+/// A request from any window to open a new window (handled outside the Hub borrow).
+enum NewWindow {
+    Empty,
+    Connect {
+        target: Box<Target>,
+        session: Option<Box<Session>>,
+        via: Option<ssh::Shared>,
+        cipher: Option<String>,
+    },
+    AdoptTab(Box<Tab>),
+}
+
+type UpdateCheck = (u64, bool, std::sync::mpsc::Receiver<Result<String, String>>);
+type UpdateInstall = (u64, update::InstallKind, std::sync::mpsc::Receiver<Result<PathBuf, String>>);
+
+/// Process-wide state shared across every OpenCRT window.
+struct Shared {
+    store: SessionStore,
+    /// Set when sessions.toml could not be read: saving is refused so the
+    /// unreadable file is not overwritten.
+    store_error: Option<String>,
+    store_rev: u64,
+    options: Options,
+    /// Why options.toml could not be read; while set it is never overwritten.
+    options_error: Option<String>,
+    options_rev: u64,
+    /// Remembered passwords and passphrases (see `secret_key`), this run only.
+    secrets: std::collections::HashMap<String, String>,
+    /// Keys loaded into the built-in agent: file and public key.
+    agent_keys: Vec<(String, russh::keys::PublicKey)>,
+    /// The built-in TFTP server, while Global Options has it on.
+    tftp: Option<tftp::Server>,
+    /// Session Manager: sessions cut or copied for pasting (paths, true when cut).
+    session_clip: Option<(Vec<String>, bool)>,
+    /// A look for a new release: (owner window, asked for from the menu, the latest tag).
+    update_check: Option<UpdateCheck>,
+    /// When the automatic update check runs next: at start-up, then a day
+    /// after each check that worked (an hour after one that failed).
+    next_update_check: Instant,
+    /// The new version being downloaded (and on macOS put in place): (owner window, what to start).
+    update_install: Option<UpdateInstall>,
+    /// Windows: the WSL distributions, listed once at start-up off the UI thread.
+    wsl_list: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    wsl_distros: Vec<String>,
+    wsl_rev: u64,
+    /// Git for Windows' installer being downloaded (Settings Sync): (owner window, result).
+    git_download: Option<(u64, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
+    /// Python being downloaded, and the scripts (tab id, file) waiting for it.
+    python_download: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    python_waiting: Vec<(u64, PathBuf)>,
+    /// Requests queued by any window to open another window.
+    pending_windows: Vec<NewWindow>,
+    /// Quit every window after the current callback/tick returns.
+    pending_exit: bool,
+    /// Number of open windows (updated by Hub).
+    window_count: usize,
+    /// Connected tabs in all OTHER open windows (updated by Hub before callbacks/ticks).
+    other_live_tabs: usize,
+    /// Shared scratchpad file and latest text.
+    scratch_file: Option<PathBuf>,
+    scratch_text: String,
+    /// Set once window geometry and open sessions have been saved on exit.
+    saved_on_exit: bool,
+}
+
+/// Per-window application state.
+struct WindowApp {
+    id: u64,
+    seen_store_rev: u64,
+    seen_options_rev: u64,
+    seen_wsl_rev: u64,
+    close_requested: bool,
+    applied_font: String,
+    applied_font_points: f32,
     tabs: Vec<Tab>,
     active: usize,
     renderer: Renderer,
@@ -1771,24 +1846,8 @@ struct App {
     mouse: Mouse,
     /// Tab whose host-key or login prompt is on screen.
     dialog_tab: Option<usize>,
-    /// Keys loaded into the built-in agent: file and public key.
-    agent_keys: Vec<(String, russh::keys::PublicKey)>,
     /// A key pair being created by Create Public Key: (file, result).
     keygen: Option<(PathBuf, std::sync::mpsc::Receiver<Result<String, String>>)>,
-    /// A look for a new release: (asked for from the menu, the latest tag).
-    update_check: Option<(bool, std::sync::mpsc::Receiver<Result<String, String>>)>,
-    /// When the automatic update check runs next: at start-up, then a day
-    /// after each check that worked (an hour after one that failed).
-    next_update_check: Instant,
-    /// The new version being downloaded (and on macOS put in place): what to start.
-    update_install: Option<(update::InstallKind, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
-    /// Windows: the WSL distributions, listed once at start-up off the UI thread.
-    wsl_list: Option<std::sync::mpsc::Receiver<Vec<String>>>,
-    /// Git for Windows' installer being downloaded (Settings Sync).
-    git_download: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
-    /// Python being downloaded, and the scripts (tab id, file) waiting for it.
-    python_download: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
-    python_waiting: Vec<(u64, PathBuf)>,
     /// Public keys being added to servers' authorized_keys: (host, result).
     uploads: Vec<(String, std::sync::mpsc::Receiver<Result<bool, String>>)>,
     /// Key files still to load into the agent (encrypted ones ask first).
@@ -1799,8 +1858,6 @@ struct App {
     /// control-characters setting the View menu shows.
     hex_shown: (u64, usize),
     controls_tab: u64,
-    /// Remembered passwords and passphrases (see `secret_key`), this run only.
-    secrets: std::collections::HashMap<String, String>,
     /// The script message or prompt on screen, and where its answer goes.
     script_dialog: Option<ScriptAnswer>,
     shown_tabs: Vec<TabData>,
@@ -1812,13 +1869,6 @@ struct App {
     connect_bar_typed: Option<String>,
     window_title: String,
 
-    store: SessionStore,
-    /// Set when sessions.toml could not be read: saving is refused so the
-    /// unreadable file is not overwritten.
-    store_error: Option<String>,
-    options: Options,
-    /// Why options.toml could not be read; while set it is never overwritten.
-    options_error: Option<String>,
     expanded: HashSet<String>,
     filter: String,
     rows: Vec<sessions::Row>,
@@ -1869,8 +1919,6 @@ struct App {
     renaming_folder: Option<String>,
     /// Session Options is editing the default session (the template).
     editing_default: bool,
-    /// The built-in TFTP server, while Global Options has it on.
-    tftp: Option<tftp::Server>,
     /// Command Manager folders the user closed (all start open).
     collapsed_commands: HashSet<String>,
     /// A multi-line paste waiting for the confirm dialog.
@@ -1898,10 +1946,8 @@ struct App {
     /// Active Sessions: the tabs picked for a group action, and its filter.
     picked_tabs: HashSet<u64>,
     tab_filter: String,
-    /// Session Manager: sessions picked with Ctrl+click (paths), and the
-    /// sessions cut or copied for pasting (paths, true when cut).
+    /// Session Manager: sessions picked with Ctrl+click (paths).
     picked_sessions: HashSet<String>,
-    session_clip: Option<(Vec<String>, bool)>,
     /// Words typed into the toolbar's Highlight field.
     adhoc: Vec<String>,
     /// Files dropped on the window, waiting for the user to pick how to send them.
@@ -1938,6 +1984,12 @@ struct App {
     /// What each pane last drew: tab id, image size and whether it had focus.
     pane_drawn: Vec<(u64, (usize, usize), bool)>,
     pane_model: Rc<VecModel<PaneData>>,
+}
+
+/// Borrowed view of one window paired with the shared process state.
+struct App<'a> {
+    win: &'a mut WindowApp,
+    shared: &'a mut Shared,
 }
 
 /// How tabs share the terminal area.
@@ -2076,8 +2128,8 @@ fn push_recent(recent: &mut Vec<String>, path: String) {
     recent.truncate(RECENT_MAX);
 }
 
-impl App {
-    fn new() -> anyhow::Result<Self> {
+impl Shared {
+    fn new() -> Self {
         let (store, store_error) = match config::sessions_file().map(|p| config::load_sessions(&p)) {
             Some(Ok(store)) => (store, None),
             Some(Err(e)) => (SessionStore::default(), Some(format!("{e:#}"))),
@@ -2090,15 +2142,58 @@ impl App {
             Some(Err(e)) => (Options::default(), Some(format!("{e:#}"))),
             None => (Options::default(), Some("no configuration directory".into())),
         };
-        let mut renderer = Renderer::new(&options.font, options.font_points * PX_PER_POINT)?;
-        renderer.set_keywords(&options.keywords);
         ssh::KEEPALIVE_SECS.store(options.keepalive_secs, std::sync::atomic::Ordering::Relaxed);
         ssh::LEGACY_EVERYWHERE.store(options.legacy_algorithms, std::sync::atomic::Ordering::Relaxed);
         ssh::TRACE.store(options.trace, std::sync::atomic::Ordering::Relaxed);
         ssh::ACCEPT_NEW_HOST_KEYS.store(options.accept_new_host_keys, std::sync::atomic::Ordering::Relaxed);
+        let scratch_file = config::dir().map(|d| d.join("scratchpad.txt"));
+        let scratch_text = scratch_file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        Self {
+            store,
+            store_error,
+            store_rev: 0,
+            options,
+            options_error,
+            options_rev: 0,
+            secrets: Default::default(),
+            agent_keys: Vec::new(),
+            tftp: None,
+            session_clip: None,
+            update_check: None,
+            next_update_check: Instant::now(),
+            update_install: None,
+            wsl_list: None,
+            wsl_distros: Vec::new(),
+            wsl_rev: 0,
+            git_download: None,
+            python_download: None,
+            python_waiting: Vec::new(),
+            pending_windows: Vec::new(),
+            pending_exit: false,
+            window_count: 0,
+            other_live_tabs: 0,
+            scratch_file,
+            scratch_text,
+            saved_on_exit: false,
+        }
+    }
+}
+
+impl WindowApp {
+    fn new(id: u64, shared: &Shared) -> anyhow::Result<Self> {
+        let options = &shared.options;
+        let mut renderer = Renderer::new(&options.font, options.font_points * PX_PER_POINT)?;
+        renderer.set_keywords(&options.keywords);
         // A hand-edited options.toml with a bad line just maps nothing.
         let key_map = input::parse_key_map(&options.key_map).unwrap_or_default();
         Ok(Self {
+            id,
+            seen_store_rev: shared.store_rev,
+            seen_options_rev: shared.options_rev,
+            seen_wsl_rev: shared.wsl_rev,
+            close_requested: false,
+            applied_font: options.font.clone(),
+            applied_font_points: options.font_points,
             tabs: Vec::new(),
             active: 0,
             renderer,
@@ -2110,32 +2205,19 @@ impl App {
             mouse: Mouse::default(),
             dialog_tab: None,
             script_dialog: None,
-            secrets: Default::default(),
             hex_shown: (u64::MAX, 0),
             controls_tab: u64::MAX,
-            agent_keys: Vec::new(),
             agent_queue: Default::default(),
             agent_keys_open: false,
             uploads: Vec::new(),
             keygen: None,
-            update_check: None,
-            next_update_check: Instant::now(),
-            update_install: None,
-            wsl_list: None,
-            git_download: None,
-            python_download: None,
-            python_waiting: Vec::new(),
             shown_tabs: Vec::new(),
             shown_recent: None,
             connect_bar_typed: None,
             window_title: String::new(),
             // Folders start expanded so every saved session is one double-click
             // away, except those the user collapsed.
-            expanded: sessions::all_folders(&store).into_iter().filter(|f| !options.collapsed_folders.contains(f)).collect(),
-            store,
-            store_error,
-            options,
-            options_error,
+            expanded: sessions::all_folders(&shared.store).into_iter().filter(|f| !options.collapsed_folders.contains(f)).collect(),
             filter: String::new(),
             rows: Vec::new(),
             rows_dirty: true,
@@ -2163,7 +2245,6 @@ impl App {
             renaming_folder: None,
             editing_many: None,
             editing_default: false,
-            tftp: None,
             collapsed_commands: HashSet::new(),
             pending_paste: None,
             notice: None,
@@ -2184,7 +2265,6 @@ impl App {
             picked_tabs: HashSet::new(),
             tab_filter: String::new(),
             picked_sessions: HashSet::new(),
-            session_clip: None,
             shown_bar: None,
             idle_bar: String::new(),
             hover_tab: None,
@@ -2201,19 +2281,22 @@ impl App {
             pane_model: Rc::new(VecModel::default()),
         })
     }
+}
+
+impl App<'_> {
 
     /// Start or stop the TFTP server to match Global Options (restarted so a
     /// new folder takes effect).
     fn apply_tftp(&mut self) {
-        self.tftp = None;
-        if !self.options.tftp_server {
+        self.shared.tftp = None;
+        if !self.shared.options.tftp_server {
             return;
         }
-        let dir = config::download_dir(&self.options.download_folder);
-        let allow = crate::forward::parse_allow(&self.options.tftp_allow).unwrap_or_default();
+        let dir = config::download_dir(&self.shared.options.download_folder);
+        let allow = crate::forward::parse_allow(&self.shared.options.tftp_allow).unwrap_or_default();
         match tftp::start(dir.clone(), (std::net::Ipv4Addr::UNSPECIFIED, TFTP_PORT).into(), allow) {
             Ok((server, _)) => {
-                self.tftp = Some(server);
+                self.shared.tftp = Some(server);
                 self.notify(format!("TFTP server on port {TFTP_PORT}, serving {}.", dir.display()));
             }
             Err(e) => self.notify(format!("TFTP server could not start on port {TFTP_PORT}: {e}")),
@@ -2223,45 +2306,112 @@ impl App {
     /// Show `text` in the status bar for a while (tab status updates would
     /// otherwise replace it on the next tick).
     fn notify(&mut self, text: impl Into<String>) {
-        self.notice = Some((one_line(&text.into()), Instant::now() + NOTICE));
+        self.win.notice = Some((one_line(&text.into()), Instant::now() + NOTICE));
     }
 
     fn save_store(&mut self) {
-        let result = match (&self.store_error, config::sessions_file()) {
+        let result = match (&self.shared.store_error, config::sessions_file()) {
             (Some(e), _) => Err(anyhow::anyhow!("sessions.toml could not be read ({e}); not overwriting it")),
-            (None, Some(path)) => config::save_sessions(&path, &self.store),
+            (None, Some(path)) => config::save_sessions(&path, &self.shared.store),
             (None, None) => Err(anyhow::anyhow!("no configuration directory")),
         };
         match result {
             Ok(()) => crate::gitsync::changed(),
             Err(e) => self.notify(tr!("Sessions not saved: {}", format!("{:#}", e))),
         }
-        self.rows_dirty = true;
+        self.shared.store_rev += 1;
+        self.win.seen_store_rev = self.shared.store_rev;
+        self.win.rows_dirty = true;
     }
 
     fn save_options(&mut self) {
-        let result = match (&self.options_error, config::options_file()) {
+        let result = match (&self.shared.options_error, config::options_file()) {
             (Some(e), _) => Err(anyhow::anyhow!("options.toml could not be read ({e}); not overwriting it")),
-            (None, Some(path)) => config::save_options(&path, config::machine_options_file().as_deref(), &self.options),
+            (None, Some(path)) => config::save_options(&path, config::machine_options_file().as_deref(), &self.shared.options),
             (None, None) => Err(anyhow::anyhow!("no configuration directory")),
         };
         match result {
             Ok(()) => crate::gitsync::changed(),
             Err(e) => self.notify(tr!("Options not saved: {}", format!("{:#}", e))),
         }
+        self.shared.options_rev += 1;
+        self.win.seen_options_rev = self.shared.options_rev;
+    }
+
+    /// Bring this window into step when another window changed options, sessions, or WSL distros.
+    fn sync_shared(&mut self, ui: &MainWindow) {
+        if self.win.seen_wsl_rev != self.shared.wsl_rev {
+            self.win.seen_wsl_rev = self.shared.wsl_rev;
+            let names = self.shared.wsl_distros.iter().map(SharedString::from).collect::<Vec<_>>();
+            ui.set_wsl_distros(ModelRc::new(VecModel::from(names)));
+        }
+        if self.win.seen_store_rev != self.shared.store_rev {
+            self.win.seen_store_rev = self.shared.store_rev;
+            self.win.rows_dirty = true;
+        }
+        if self.win.seen_options_rev != self.shared.options_rev {
+            self.win.seen_options_rev = self.shared.options_rev;
+            let o = &self.shared.options;
+            ui.set_theme_mode(o.theme.index());
+            apply_desktop_colours(ui, o.theme);
+            ui.global::<crate::Theme>().set_ui_scale(o.ui_scale());
+            ui.set_show_menubar(o.show_menubar);
+            ui.set_show_connect_bar(o.show_connect_bar);
+            ui.set_paste_on_right(o.paste_on_right_click);
+            ui.set_trace(o.trace);
+            self.win.key_map = input::parse_key_map(&o.key_map).unwrap_or_default();
+            if self.win.applied_font != o.font {
+                self.win.renderer.set_font(&o.font);
+                self.win.applied_font = o.font.clone();
+            }
+            if (self.win.applied_font_points - o.font_points).abs() > 0.01 {
+                let scale = self.win.scale.max(1.0);
+                self.win.renderer.set_px(o.font_points * PX_PER_POINT * scale);
+                self.win.applied_font_points = o.font_points;
+            }
+            let scrollback = o.scrollback;
+            let cursor = cursor_shape(o.cursor);
+            let delims = o.word_delimiters.clone();
+            let host_copy = o.host_clipboard;
+            let download_dir = config::download_dir(&o.download_folder);
+            let python = o.python.clone();
+            let remember_secrets = o.remember_secrets;
+            for tab in &mut self.win.tabs {
+                tab.terminal.set_cursor_shape(cursor);
+                tab.terminal.set_word_delimiters(&delims);
+                tab.terminal.set_scrollback(scrollback);
+                tab.terminal.set_host_copy(host_copy);
+                tab.download_dir = download_dir.clone();
+                tab.python = python.clone();
+                if !remember_secrets {
+                    (tab.target.cached_password, tab.target.cached_passphrase) = (None, None);
+                }
+                tab.dirty = true;
+            }
+            self.apply_keywords();
+            self.show_connect_history(ui);
+            self.show_languages(ui);
+            self.show_buttons(ui);
+            self.show_snapshots(ui);
+            show_scheme_lists(ui);
+            self.draw_dock_labels(ui);
+            if self.win.tabs.is_empty() {
+                ui.set_status_text(tr!("Ready").into());
+            }
+        }
     }
 
     /// Terminal grid size that fits the current area.
     fn grid_size(&self) -> (usize, usize) {
-        let cols = (self.pixels.0 / self.renderer.cell_w).max(2);
-        let rows = (self.pixels.1 / self.renderer.cell_h).max(2);
+        let cols = (self.win.pixels.0 / self.win.renderer.cell_w).max(2);
+        let rows = (self.win.pixels.1 / self.win.renderer.cell_h).max(2);
         (cols, rows)
     }
 
     /// Cell size in logical pixels (what the UI reports pointer positions in).
     fn logical_cell(&self) -> (f32, f32) {
-        let scale = self.scale.max(0.5);
-        (self.renderer.cell_w as f32 / scale, self.renderer.cell_h as f32 / scale)
+        let scale = self.win.scale.max(0.5);
+        (self.win.renderer.cell_w as f32 / scale, self.win.renderer.cell_h as f32 / scale)
     }
 
     /// Open a tab for `target`, using the saved session's settings if given.
@@ -2273,10 +2423,10 @@ impl App {
     fn open_tab_via(&mut self, target: Target, session: Option<&Session>, via: Option<ssh::Shared>) {
         let (cols, rows) = self.grid_size();
         let mut terminal = Terminal::new(cols, rows);
-        terminal.set_scrollback(self.options.scrollback);
-        terminal.set_cursor_shape(cursor_shape(self.options.cursor));
-        terminal.set_word_delimiters(&self.options.word_delimiters);
-        terminal.set_host_copy(self.options.host_clipboard);
+        terminal.set_scrollback(self.shared.options.scrollback);
+        terminal.set_cursor_shape(cursor_shape(self.shared.options.cursor));
+        terminal.set_word_delimiters(&self.shared.options.word_delimiters);
+        terminal.set_host_copy(self.shared.options.host_clipboard);
         let mut tab = Tab::new(target, terminal);
         // RDP or VNC through a jump host logs in to it with the same key as SSH sessions.
         let desktop = matches!(tab.target.protocol, Protocol::Rdp | Protocol::Vnc);
@@ -2287,16 +2437,16 @@ impl App {
                 Protocol::Rdp | Protocol::Vnc => std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default(),
                 _ => tab.target.user.clone(),
             };
-            tab.target.hops = resolve_hops(&spec, &default_user, &self.store, &self.options.credentials);
+            tab.target.hops = resolve_hops(&spec, &default_user, &self.shared.store, &self.shared.options.credentials);
         }
-        if ssh_login && tab.target.key_path.is_none() && !self.options.global_key.is_empty() {
-            tab.target.key_path = Some(config::expand_env(&self.options.global_key));
+        if ssh_login && tab.target.key_path.is_none() && !self.shared.options.global_key.is_empty() {
+            tab.target.key_path = Some(config::expand_env(&self.shared.options.global_key));
         }
-        tab.download_dir = config::download_dir(&self.options.download_folder);
-        tab.python = self.options.python.clone();
+        tab.download_dir = config::download_dir(&self.shared.options.download_folder);
+        tab.python = self.shared.options.python.clone();
         // Ad-hoc connections (Quick Connect, connect bar, command line) take
         // the Default Session's settings.
-        let settings = session.unwrap_or(&self.store.default_session);
+        let settings = session.unwrap_or(&self.shared.store.default_session);
         if tab.target.sftp || tab.target.tunnels {
             // No logon script, anti-idle or session log at an sftp> prompt or for tunnels.
             tab.color = settings.tab_color.clone();
@@ -2306,42 +2456,42 @@ impl App {
         tab.session = session.map(Session::path);
         tab.terminal.scheme = self.scheme_for(Some(settings));
         tab.via = via;
-        tab.group = self.tabs.get(self.active).map_or(0, |t| t.group);
-        remember(&mut tab.target, &self.secrets);
-        if self.defer_connect {
+        tab.group = self.win.tabs.get(self.win.active).map_or(0, |t| t.group);
+        remember(&mut tab.target, &self.shared.secrets);
+        if self.win.defer_connect {
             tab.defer();
         } else {
             tab.connect();
         }
-        self.tabs.push(tab);
-        self.select(self.tabs.len() - 1);
+        self.win.tabs.push(tab);
+        self.select(self.win.tabs.len() - 1);
     }
 
     fn scheme_for(&self, session: Option<&Session>) -> &'static crate::terminal::Scheme {
         match session.map(|s| s.scheme.as_str()) {
             Some(name) if !name.is_empty() => scheme_named(name),
-            _ => scheme_named(&self.options.scheme),
+            _ => scheme_named(&self.shared.options.scheme),
         }
     }
 
     fn open_session(&mut self, index: usize) {
-        let Some(s) = self.store.sessions.get(index).cloned() else {
+        let Some(s) = self.shared.store.sessions.get(index).cloned() else {
             return;
         };
-        self.open_tab(Target::from_session(&s, &self.options.credentials), Some(&s));
-        push_recent(&mut self.options.recent_sessions, s.path());
+        self.open_tab(Target::from_session(&s, &self.shared.options.credentials), Some(&s));
+        push_recent(&mut self.shared.options.recent_sessions, s.path());
         self.save_options();
     }
 
     /// File menu > a recent session: open it if it still exists.
     fn open_recent(&mut self, index: usize) {
-        let Some(path) = self.options.recent_sessions.get(index).cloned() else {
+        let Some(path) = self.shared.options.recent_sessions.get(index).cloned() else {
             return;
         };
-        match self.store.sessions.iter().position(|s| s.path() == path) {
+        match self.shared.store.sessions.iter().position(|s| s.path() == path) {
             Some(i) => self.open_session(i),
             None => {
-                self.options.recent_sessions.remove(index);
+                self.shared.options.recent_sessions.remove(index);
                 self.save_options();
                 self.notify(tr!("Session {} no longer exists.", path));
             }
@@ -2349,33 +2499,33 @@ impl App {
     }
 
     fn active_tab(&mut self) -> Option<&mut Tab> {
-        self.tabs.get_mut(self.active)
+        self.win.tabs.get_mut(self.win.active)
     }
 
     fn select(&mut self, index: usize) {
-        if index < self.tabs.len() {
-            if index != self.active {
+        if index < self.win.tabs.len() {
+            if index != self.win.active {
                 self.rdp_release_all();
             }
-            self.active = index;
-            self.tabs[index].unseen = false;
-            self.stamp += 1;
-            self.tabs[index].shown_at = self.stamp;
+            self.win.active = index;
+            self.win.tabs[index].unseen = false;
+            self.win.stamp += 1;
+            self.win.tabs[index].shown_at = self.win.stamp;
             // Text copied in another tab can be pasted on this desktop.
-            self.tabs[index].clip_check = true;
-            self.tabs[index].dirty = true;
+            self.win.tabs[index].clip_check = true;
+            self.win.tabs[index].dirty = true;
         }
     }
 
     /// Close a tab, asking first while it is still connected.
     fn close_tab(&mut self, index: usize, ui: &MainWindow) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some(tab) = self.win.tabs.get(index) else {
             return;
         };
         if tab.lock.is_some() {
             return self.notify(tr!("That tab is locked: unlock it first (its tab menu)."));
         }
-        if tab.state == State::Closed || !self.options.confirm_disconnect {
+        if tab.state == State::Closed || !self.shared.options.confirm_disconnect {
             return self.remove_tab(index, ui);
         }
         let message = format!("{} is still connected. Disconnect and close the tab?", tab.title());
@@ -2385,15 +2535,15 @@ impl App {
     /// Active Sessions: a click picks one tab (and shows it); Ctrl+click adds
     /// it to the picked tabs or takes it out.
     fn active_pick(&mut self, index: usize, add: bool) {
-        let Some(id) = self.tabs.get(index).map(|t| t.id) else {
+        let Some(id) = self.win.tabs.get(index).map(|t| t.id) else {
             return;
         };
         if add {
-            if !self.picked_tabs.remove(&id) {
-                self.picked_tabs.insert(id);
+            if !self.win.picked_tabs.remove(&id) {
+                self.win.picked_tabs.insert(id);
             }
         } else {
-            self.picked_tabs = [id].into();
+            self.win.picked_tabs = [id].into();
             self.select(index);
         }
     }
@@ -2407,17 +2557,17 @@ impl App {
             return self.notify(tr!("This session has no port forwards: add them in Session Options > Port Forwarding."));
         }
         self.open_tab(Target { sftp: false, files: false, tunnels: true, ..target }, None);
-        if let Some(tab) = self.tabs.last_mut() {
+        if let Some(tab) = self.win.tabs.last_mut() {
             tab.color = color;
         }
     }
 
     /// Close every tab but `index`, asking first when some are connected.
     fn close_others(&mut self, index: usize, ui: &MainWindow) {
-        let others: Vec<&Tab> = self.tabs.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, t)| t).collect();
+        let others: Vec<&Tab> = self.win.tabs.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, t)| t).collect();
         let ids: Vec<u64> = others.iter().filter(|t| t.lock.is_none()).map(|t| t.id).collect();
         let connected = others.iter().filter(|t| t.lock.is_none() && t.state != State::Closed).count();
-        if connected > 0 && self.options.confirm_disconnect {
+        if connected > 0 && self.shared.options.confirm_disconnect {
             let message = tr!("Close {} other tabs, {} of them connected?", ids.len(), connected);
             return self.ask_confirm(ui, &message, Deletion::Tabs(ids));
         }
@@ -2426,20 +2576,20 @@ impl App {
 
     /// Active Sessions: do `name` to the picked tabs.
     fn active_act(&mut self, name: &str, ui: &MainWindow) {
-        let picked: Vec<usize> = self.tabs.iter().enumerate().filter(|(_, t)| self.picked_tabs.contains(&t.id)).map(|(i, _)| i).collect();
-        let picked = if picked.is_empty() { vec![self.active] } else { picked };
+        let picked: Vec<usize> = self.win.tabs.iter().enumerate().filter(|(_, t)| self.win.picked_tabs.contains(&t.id)).map(|(i, _)| i).collect();
+        let picked = if picked.is_empty() { vec![self.win.active] } else { picked };
         match name {
             "close" => {
-                let ids: Vec<u64> = picked.iter().filter_map(|i| self.tabs.get(*i).map(|t| t.id)).collect();
-                let connected = picked.iter().filter(|i| self.tabs.get(**i).is_some_and(|t| t.state != State::Closed)).count();
-                if connected > 0 && self.options.confirm_disconnect {
+                let ids: Vec<u64> = picked.iter().filter_map(|i| self.win.tabs.get(*i).map(|t| t.id)).collect();
+                let connected = picked.iter().filter(|i| self.win.tabs.get(**i).is_some_and(|t| t.state != State::Closed)).count();
+                if connected > 0 && self.shared.options.confirm_disconnect {
                     let message = tr!("Close {} tabs, {} of them connected?", ids.len(), connected);
                     return self.ask_confirm(ui, &message, Deletion::Tabs(ids));
                 }
                 self.remove_tabs(&ids, ui);
             }
             "lock" => {
-                let ids = picked.iter().filter_map(|i| self.tabs.get(*i)).filter(|t| t.lock.is_none()).map(|t| t.id).collect();
+                let ids = picked.iter().filter_map(|i| self.win.tabs.get(*i)).filter(|t| t.lock.is_none()).map(|t| t.id).collect();
                 self.ask_lock(ids, LockStep::Lock { hide: false }, ui);
             }
             action => {
@@ -2461,7 +2611,7 @@ impl App {
             LockStep::Unlock => tr!("Password:"),
         };
         let title = if step == LockStep::Unlock { tr!("Unlock Session") } else { tr!("Lock Session") };
-        self.script_dialog = Some(ScriptAnswer::Lock(ids, step));
+        self.win.script_dialog = Some(ScriptAnswer::Lock(ids, step));
         show_script_dialog(ui, &title, &text, Some(""), true);
     }
 
@@ -2473,13 +2623,13 @@ impl App {
                 if first.0 != password {
                     return self.notify(tr!("The passwords did not match; the tab is not locked."));
                 }
-                for tab in self.tabs.iter_mut().filter(|t| ids.contains(&t.id)) {
+                for tab in self.win.tabs.iter_mut().filter(|t| ids.contains(&t.id)) {
                     tab.lock = Some((first.clone(), hide));
                     tab.dirty = true;
                 }
             }
             LockStep::Unlock => {
-                let Some(tab) = self.tabs.iter_mut().find(|t| ids.contains(&t.id)) else {
+                let Some(tab) = self.win.tabs.iter_mut().find(|t| ids.contains(&t.id)) else {
                     return;
                 };
                 if tab.lock.as_ref().is_some_and(|(secret, _)| secret.0 == password) {
@@ -2493,57 +2643,142 @@ impl App {
     }
 
     fn remove_tabs(&mut self, ids: &[u64], ui: &MainWindow) {
-        let unlocked: Vec<u64> = ids.iter().copied().filter(|id| self.tabs.iter().any(|t| t.id == *id && t.lock.is_none())).collect();
+        let unlocked: Vec<u64> = ids.iter().copied().filter(|id| self.win.tabs.iter().any(|t| t.id == *id && t.lock.is_none())).collect();
         if unlocked.len() < ids.len() {
             self.notify(tr!("Locked tabs were left open."));
         }
         let ids = unlocked;
-        while let Some(i) = self.tabs.iter().position(|t| ids.contains(&t.id)) {
+        while let Some(i) = self.win.tabs.iter().position(|t| ids.contains(&t.id)) {
             self.remove_tab(i, ui);
         }
-        self.picked_tabs.clear();
+        self.win.picked_tabs.clear();
+    }
+
+    fn take_tab(&mut self, index: usize, ui: &MainWindow) -> Option<Tab> {
+        if index >= self.win.tabs.len() {
+            return None;
+        }
+        let removed = self.win.tabs.remove(index);
+        self.win.picked_tabs.remove(&removed.id);
+        if self.win.hover_tab.is_some_and(|(id, ..)| id == removed.id) {
+            self.win.hover_tab = None;
+        }
+        if self.win.preview.as_ref().is_some_and(|(id, ..)| *id == removed.id) {
+            self.win.preview = None;
+        }
+        let was_active = index == self.win.active;
+        // Removing a tab to the left keeps the same tab active.
+        if index < self.win.active {
+            self.win.active -= 1;
+        }
+        if self.win.dialog_tab.is_some() {
+            // Re-raised next tick for whichever tab still has a prompt.
+            self.win.dialog_tab = None;
+            ui.set_dialog(DIALOG_NONE);
+        }
+        if self.win.active >= self.win.tabs.len() {
+            self.win.active = self.win.tabs.len().saturating_sub(1);
+        }
+        // The group's next most recent tab takes over, else the nearest tab.
+        if was_active && let Some(next) = shown_in(&self.win.tabs, removed.group) {
+            self.select(next);
+        }
+        compact_groups(&mut self.win.tabs);
+        if let Some(tab) = self.active_tab() {
+            tab.dirty = true;
+        }
+        Some(removed)
     }
 
     fn remove_tab(&mut self, index: usize, ui: &MainWindow) {
-        if index >= self.tabs.len() {
+        let _ = self.take_tab(index, ui);
+    }
+
+    /// Detach tab `index` into a brand-new window, keeping its live connection intact.
+    fn detach_tab(&mut self, index: usize, ui: &MainWindow) {
+        if self.win.tabs.len() <= 1 || index >= self.win.tabs.len() {
             return;
         }
-        let closed = self.tabs.remove(index);
-        let was_active = index == self.active;
-        // Closing a tab to the left keeps the same tab active.
-        if index < self.active {
-            self.active -= 1;
+        if self.win.dialog_tab.is_some() || self.win.editing_tab.is_some() || self.win.renaming_tab.is_some() {
+            return;
         }
-        if self.dialog_tab.is_some() {
-            // Re-raised next tick for whichever tab still has a prompt.
-            self.dialog_tab = None;
-            ui.set_dialog(DIALOG_NONE);
-        }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len().saturating_sub(1);
-        }
-        // The group's next most recent tab takes over, else the nearest tab.
-        if was_active && let Some(next) = shown_in(&self.tabs, closed.group) {
-            self.select(next);
-        }
-        compact_groups(&mut self.tabs);
-        if let Some(tab) = self.active_tab() {
+        if let Some(mut tab) = self.take_tab(index, ui) {
+            tab.group = 0;
             tab.dirty = true;
+            tab.unseen = false;
+            self.shared.pending_windows.push(NewWindow::AdoptTab(Box::new(tab)));
+        }
+    }
+
+    /// Adopt a detached live tab as the initial tab of a newly opened window.
+    fn adopt_tab(&mut self, mut tab: Tab) {
+        tab.group = 0;
+        tab.dirty = true;
+        tab.unseen = false;
+        self.win.stamp += 1;
+        tab.shown_at = self.win.stamp;
+        self.win.tabs.push(tab);
+        self.win.active = self.win.tabs.len() - 1;
+    }
+
+    /// Clone tab `index` into either a new tab here or a new window.
+    fn clone_tab(&mut self, index: usize, new_window: bool) {
+        let Some(tab) = self.win.tabs.get(index) else {
+            return;
+        };
+        let target = tab.target.clone();
+        let session = tab.session.as_ref().and_then(|p| self.shared.store.sessions.iter().find(|s| s.path() == *p)).cloned();
+        // A logged-in SSH2 shell clones as a new channel on its connection.
+        let via = tab.link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
+        let cipher = via.as_ref().map(|_| tab.cipher.clone());
+        // The connection's forwards belong to the original tab; a clone that later
+        // reconnects on its own must not try to bind the same ports.
+        let target = if via.is_some() { Target { forwards: Vec::new(), ..target } } else { target };
+        if new_window {
+            self.shared.pending_windows.push(NewWindow::Connect {
+                target: Box::new(target),
+                session: session.map(Box::new),
+                via,
+                cipher,
+            });
+        } else {
+            self.open_tab_via(target, session.as_ref(), via);
+            if let (Some(tab), Some(cipher)) = (self.win.tabs.last_mut(), cipher) {
+                tab.cipher = cipher;
+            }
+        }
+    }
+
+    /// Run the configured Global Options > Terminal > Tab double-click action on tab `index`.
+    fn tab_double_click(&mut self, index: usize, ui: &MainWindow) {
+        if index >= self.win.tabs.len() {
+            return;
+        }
+        match self.shared.options.tab_double_click {
+            TabDoubleClick::None => {}
+            TabDoubleClick::Close => self.close_tab(index, ui),
+            TabDoubleClick::Clone => {
+                self.clone_tab(index, false);
+                ui.invoke_focus_terminal();
+            }
+            TabDoubleClick::CloneNewWindow => self.clone_tab(index, true),
+            TabDoubleClick::SendNewWindow => self.detach_tab(index, ui),
+            TabDoubleClick::Rename => self.rename_tab(index, ui),
         }
     }
 
     fn copy(&mut self) {
-        let Some(text) = self.tabs.get(self.active).and_then(|t| t.terminal.selection_text()) else {
+        let Some(text) = self.win.tabs.get(self.win.active).and_then(|t| t.terminal.selection_text()) else {
             return;
         };
-        if let Some(clipboard) = self.clipboard.as_mut() {
+        if let Some(clipboard) = self.win.clipboard.as_mut() {
             let _ = clipboard.set_text(text);
         }
     }
 
     /// Print `text` with Global Options' page setup.
     fn print(&mut self, text: &str) {
-        let o = &self.options;
+        let o = &self.shared.options;
         let setup = crate::print::PageSetup { printer: o.print_printer.clone(), font_size: o.print_font_size, margin_mm: o.print_margin_mm };
         match crate::print::print(text, &setup) {
             Ok(()) => self.notify(tr!("Sent to the printer.")),
@@ -2553,11 +2788,11 @@ impl App {
 
     /// Copy the selection as coloured HTML, with the plain text for programs that take only text.
     fn copy_html(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.win.tabs.get(self.win.active) else { return };
         let (Some(html), Some(text)) = (tab.terminal.selection_html(), tab.terminal.selection_text()) else {
             return;
         };
-        if let Some(clipboard) = self.clipboard.as_mut() {
+        if let Some(clipboard) = self.win.clipboard.as_mut() {
             let _ = clipboard.set_html(html, Some(text));
         }
     }
@@ -2566,7 +2801,7 @@ impl App {
     #[cfg(target_os = "linux")]
     fn set_primary(&mut self, text: String) {
         use arboard::{LinuxClipboardKind, SetExtLinux};
-        if let Some(clipboard) = self.clipboard.as_mut() {
+        if let Some(clipboard) = self.win.clipboard.as_mut() {
             let _ = clipboard.set().clipboard(LinuxClipboardKind::Primary).text(text);
         }
     }
@@ -2574,7 +2809,7 @@ impl App {
     #[cfg(target_os = "linux")]
     fn primary_text(&mut self) -> Option<String> {
         use arboard::{GetExtLinux, LinuxClipboardKind};
-        self.clipboard.as_mut()?.get().clipboard(LinuxClipboardKind::Primary).text().ok()
+        self.win.clipboard.as_mut()?.get().clipboard(LinuxClipboardKind::Primary).text().ok()
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -2586,7 +2821,7 @@ impl App {
     }
 
     fn paste(&mut self) {
-        if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+        if let Some(text) = self.win.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
             self.paste_checked(text);
         }
     }
@@ -2594,9 +2829,9 @@ impl App {
     fn paste_checked(&mut self, text: String) {
         // Several lines can run several commands at once: ask first if wanted
         // (the dialog is raised on the next tick, which has the UI).
-        let receivable = self.send_to_all || self.tabs.get(self.active).is_some_and(|t| t.state == State::Connected);
-        if self.options.confirm_multiline_paste && receivable && paste_lines(&text) > 1 {
-            self.pending_paste = Some(text);
+        let receivable = self.win.send_to_all || self.win.tabs.get(self.win.active).is_some_and(|t| t.state == State::Connected);
+        if self.shared.options.confirm_multiline_paste && receivable && paste_lines(&text) > 1 {
+            self.win.pending_paste = Some(text);
             return;
         }
         self.paste_text(&text);
@@ -2604,21 +2839,21 @@ impl App {
 
     fn paste_text(&mut self, text: &str) {
         if let Some(pacer) = self.pacer(text) {
-            for (i, tab) in self.tabs.iter_mut().enumerate() {
-                if (self.send_to_all || i == self.active) && tab.state == State::Connected && tab.lock.is_none() {
+            for (i, tab) in self.win.tabs.iter_mut().enumerate() {
+                if (self.win.send_to_all || i == self.win.active) && tab.state == State::Connected && tab.lock.is_none() {
                     tab.pacer = Some(pacer.clone());
                 }
             }
             return;
         }
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.win.tabs.get(self.win.active) {
             let bracketed = tab.terminal.mode().contains(TermMode::BRACKETED_PASTE);
             self.send_input(input::paste_bytes(text, bracketed));
         }
     }
 
     fn action(&mut self, name: &str, ui: &MainWindow) {
-        let active = self.active;
+        let active = self.win.active;
         if let Some(i) = name.strip_prefix("recent-").and_then(|i| i.parse().ok()) {
             self.open_recent(i);
             return ui.invoke_focus_terminal();
@@ -2627,8 +2862,8 @@ impl App {
             return self.open_snapshot(i, ui);
         }
         if let Some(i) = name.strip_prefix("snapshot-delete-").and_then(|i| i.parse::<usize>().ok()) {
-            if i < self.options.snapshots.len() {
-                let gone = self.options.snapshots.remove(i).name;
+            if i < self.shared.options.snapshots.len() {
+                let gone = self.shared.options.snapshots.remove(i).name;
                 self.save_options();
                 self.show_snapshots(ui);
                 self.notify(tr!("Deleted the snapshot \"{}\".", gone));
@@ -2639,29 +2874,29 @@ impl App {
             return self.pick_language(i, ui);
         }
         if name == "connect-history-clear" {
-            self.options.connect_history.clear();
+            self.shared.options.connect_history.clear();
             self.save_options();
             return self.show_connect_history(ui);
         }
         if name == "button-bar-new" {
-            self.naming_bar = true;
+            self.win.naming_bar = true;
             ui.set_name_title("New Button Bar".into());
             ui.set_name_label(tr!("Bar name:").into());
             ui.set_name_value(SharedString::new());
             ui.set_dialog(DIALOG_NAME);
             return;
         }
-        let bar = self.shown_bar.clone().unwrap_or_default();
+        let bar = self.win.shown_bar.clone().unwrap_or_default();
         if name == "button-bar-rename" && !bar.is_empty() {
             ui.set_name_title("Rename Button Bar".into());
             ui.set_name_label(tr!("Bar name:").into());
             ui.set_name_value(bar.as_str().into());
-            self.renaming_bar = Some(bar);
+            self.win.renaming_bar = Some(bar);
             ui.set_dialog(DIALOG_NAME);
             return;
         }
         if name == "button-bar-delete" && !bar.is_empty() {
-            let message = match self.options.buttons.iter().filter(|b| b.bar.eq_ignore_ascii_case(&bar)).count() {
+            let message = match self.shared.options.buttons.iter().filter(|b| b.bar.eq_ignore_ascii_case(&bar)).count() {
                 0 => tr!("Delete the button bar \"{}\"? Sessions that use it go back to the Default bar.", bar),
                 n => tr!("Delete the button bar \"{}\" and its buttons ({})? Sessions that use it go back to the Default bar.", bar, n),
             };
@@ -2669,7 +2904,7 @@ impl App {
             return;
         }
         if name == "snapshot-save" {
-            self.naming_snapshot = true;
+            self.win.naming_snapshot = true;
             ui.set_name_title("Save Snapshot".into());
             ui.set_name_label(tr!("Snapshot name:").into());
             ui.set_name_value(SharedString::new());
@@ -2677,16 +2912,16 @@ impl App {
             return;
         }
         match name {
-            "tile-columns" => self.layout = Layout::Columns,
-            "tile-rows" => self.layout = Layout::Rows,
-            "untile" => self.layout = Layout::Tabs,
+            "tile-columns" => self.win.layout = Layout::Columns,
+            "tile-rows" => self.win.layout = Layout::Rows,
+            "untile" => self.win.layout = Layout::Tabs,
             "merge-groups" => {
-                for tab in &mut self.tabs {
+                for tab in &mut self.win.tabs {
                     tab.group = 0;
                 }
             }
             "show-menubar" => {
-                self.options.show_menubar = true;
+                self.shared.options.show_menubar = true;
                 ui.set_show_menubar(true);
                 self.save_options();
             }
@@ -2707,17 +2942,22 @@ impl App {
             }
             // For a key map (SecureCRT has Alt+R): the toolbar's box, else the dialog.
             "focus-connect-bar" if ui.get_show_connect_bar() => return ui.set_connect_bar_focus(ui.get_connect_bar_focus() + 1),
-            "quick-connect" | "focus-connect-bar" => {
-                self.connect_bar_typed = None;
-                let target = (self.tabs.get(active).map(|t| t.target.clone()))
-                    .unwrap_or_else(|| Target::from_session(&self.store.default_session, &self.options.credentials));
-                show_quick_connect(ui, &target);
+            "quick-connect" | "connect-in-tab" | "focus-connect-bar" => {
+                self.win.connect_bar_typed = None;
+                let target = (self.win.tabs.get(active).map(|t| t.target.clone()))
+                    .unwrap_or_else(|| Target::from_session(&self.shared.store.default_session, &self.shared.options.credentials));
+                let open_in_tab = if name == "connect-in-tab" { true } else { self.shared.options.quick_connect_in_tab };
+                show_quick_connect(ui, &target, open_in_tab);
+            }
+            "new-window" => {
+                self.shared.pending_windows.push(NewWindow::Empty);
+                return;
             }
             "session-options" => return self.session_options_for_active(ui),
             "default-session" => {
-                let template = Session { name: "Default".into(), ..self.store.default_session.clone() };
+                let template = Session { name: "Default".into(), ..self.shared.store.default_session.clone() };
                 self.show_session_options(ui, &template, None, None);
-                self.editing_default = true;
+                self.win.editing_default = true;
                 ui.set_so_template(true);
                 return;
             }
@@ -2741,13 +2981,13 @@ impl App {
             "kermit-receive" => self.transfer("kermit", false, None),
             "scp-send" => self.scp_send(None),
             "scp-receive" => {
-                self.naming_scp = true;
+                self.win.naming_scp = true;
                 ui.set_name_title("Receive SCP".into());
                 ui.set_name_label(tr!("Remote file path:").into());
                 ui.set_name_value(SharedString::new());
                 ui.set_dialog(DIALOG_NAME);
             }
-            "send-break" => match self.tabs.get(self.active) {
+            "send-break" => match self.win.tabs.get(self.win.active) {
                 Some(tab) if tab.state == State::Connected && matches!(tab.target.protocol, Protocol::Serial | Protocol::Telnet) => {
                     if let Some(ssh) = tab.ssh.as_ref() {
                         ssh.send_break();
@@ -2780,8 +3020,8 @@ impl App {
                 return;
             }
             "colour-schemes" => {
-                let current = schemes().iter().position(|s| s.name == self.options.scheme).unwrap_or(0);
-                ui.set_sc_default(self.options.scheme.as_str().into());
+                let current = schemes().iter().position(|s| s.name == self.shared.options.scheme).unwrap_or(0);
+                ui.set_sc_default(self.shared.options.scheme.as_str().into());
                 self.scheme_pick(current, ui);
                 ui.set_dialog(DIALOG_SCHEMES);
                 return;
@@ -2797,7 +3037,7 @@ impl App {
             "agent-keys" => {
                 self.show_agent_keys(ui);
                 ui.set_agent_selected(-1);
-                ui.set_agent_load(self.options.agent_load_keys);
+                ui.set_agent_load(self.shared.options.agent_load_keys);
                 ui.set_dialog(DIALOG_AGENT);
                 return;
             }
@@ -2809,20 +3049,20 @@ impl App {
                     None => dialog,
                 };
                 if let Some(path) = dialog.pick_file() {
-                    self.agent_queue.push_back(path.display().to_string());
+                    self.win.agent_queue.push_back(path.display().to_string());
                     self.agent_next(ui);
                 }
                 return;
             }
             "agent-remove" => {
                 if let Ok(i) = usize::try_from(ui.get_agent_selected())
-                    && i < self.agent_keys.len()
+                    && i < self.shared.agent_keys.len()
                 {
-                    let (path, public) = self.agent_keys.remove(i);
+                    let (path, public) = self.shared.agent_keys.remove(i);
                     if let Err(e) = crate::agent::remove(&public) {
                         self.notify(format!("Agent: {e}"));
                     }
-                    self.options.agent_keys.retain(|p| *p != path);
+                    self.shared.options.agent_keys.retain(|p| *p != path);
                     self.save_options();
                 }
                 ui.set_agent_selected(-1);
@@ -2830,16 +3070,16 @@ impl App {
                 return;
             }
             "agent-close" => {
-                self.options.agent_load_keys = ui.get_agent_load();
+                self.shared.options.agent_load_keys = ui.get_agent_load();
                 self.save_options();
                 ui.set_dialog(DIALOG_NONE);
                 ui.invoke_focus_terminal();
                 return;
             }
             "master-password" => return self.show_master_password(ui, if config::master_password_set() { 2 } else { 1 }),
-            "securecrt-passwords" if !self.securecrt_passwords.is_empty() => {
+            "securecrt-passwords" if !self.win.securecrt_passwords.is_empty() => {
                 if !self.unlock_first(ui, "securecrt-passwords") {
-                    ui.set_mp_count(self.securecrt_passwords.len() as i32);
+                    ui.set_mp_count(self.win.securecrt_passwords.len() as i32);
                     self.show_master_password(ui, 3);
                 }
                 return;
@@ -2895,7 +3135,7 @@ impl App {
                 return;
             }
             "host-key-remove" => {
-                let line = usize::try_from(ui.get_host_key_selected()).ok().and_then(|i| self.host_key_lines.get(i).copied());
+                let line = usize::try_from(ui.get_host_key_selected()).ok().and_then(|i| self.win.host_key_lines.get(i).copied());
                 if let (Some(line), Some(path)) = (line, config::known_hosts())
                     && let Err(e) = ssh::known_hosts_remove(&path, line)
                 {
@@ -2914,7 +3154,7 @@ impl App {
                 return self.check_updates(ui, true);
             }
             "install-update" => {
-                let live = self.tabs.iter().filter(|t| t.state != State::Closed).count();
+                let live = self.win.tabs.iter().filter(|t| t.state != State::Closed).count();
                 match live {
                     0 => self.install_update(ui),
                     1 => self.ask_confirm(ui, &tr!("Updating restarts OpenCRT and disconnects the connected session. Update now?"), Deletion::Update),
@@ -2931,16 +3171,18 @@ impl App {
             "reconnect" => self.tab_action(active, "reconnect"),
             "disconnect" => self.tab_action(active, "disconnect"),
             "disconnect-all" => {
-                for tab in self.tabs.iter_mut().filter(|t| t.state != State::Closed) {
+                for tab in self.win.tabs.iter_mut().filter(|t| t.state != State::Closed) {
                     tab.disconnect(&tr!("Disconnected."));
                 }
             }
             "clone" => self.tab_action(active, "clone"),
+            "clone-new-window" => self.tab_action(active, "clone-new-window"),
+            "send-new-window" => self.detach_tab(active, ui),
             "sftp-tab" => self.tab_action(active, "sftp"),
             "sftp-gui-tab" => self.tab_action(active, "sftp-gui"),
             "next-tunnel" => {
-                let n = self.tabs.len();
-                if let Some(i) = (1..=n).map(|k| (active + k) % n).find(|&i| self.tabs[i].target.tunnels) {
+                let n = self.win.tabs.len();
+                if let Some(i) = (1..=n).map(|k| (active + k) % n).find(|&i| self.win.tabs[i].target.tunnels) {
                     self.select(i);
                 }
             }
@@ -2948,14 +3190,14 @@ impl App {
             "close-tab" => self.close_tab(active, ui),
             "exit" => {
                 if self.may_exit(ui) {
-                    let _ = slint::quit_event_loop();
+                    self.shared.pending_exit = true;
                 }
                 return;
             }
             "copy" => self.copy(),
             "copy-html" => self.copy_html(),
             "print-screen" | "print-selection" => {
-                let text = self.tabs.get(self.active).and_then(|t| match name {
+                let text = self.win.tabs.get(self.win.active).and_then(|t| match name {
                     "print-screen" => Some(t.terminal.screen_text()),
                     _ => t.terminal.selection_text(),
                 });
@@ -2964,7 +3206,7 @@ impl App {
                 }
             }
             "auto-print" => {
-                if let Some(tab) = self.tabs.get_mut(self.active) {
+                if let Some(tab) = self.win.tabs.get_mut(self.win.active) {
                     match tab.auto_print.take() {
                         Some(collected) => {
                             let text = crate::log::plain_text(&collected);
@@ -2978,8 +3220,8 @@ impl App {
                 }
             }
             "web-search" => {
-                if let Some(text) = self.tabs.get(self.active).and_then(|t| t.terminal.selection_text()) {
-                    let url = search_url(&self.options.web_search, &text);
+                if let Some(text) = self.win.tabs.get(self.win.active).and_then(|t| t.terminal.selection_text()) {
+                    let url = search_url(&self.shared.options.web_search, &text);
                     if let Err(e) = webbrowser::open(&url) {
                         self.notify(tr!("Cannot open {}: {}", url, e));
                     }
@@ -3012,8 +3254,8 @@ impl App {
                     tab.dirty = true;
                 }
             }
-            "next-tab" | "previous-tab" if !self.tabs.is_empty() => {
-                let n = self.tabs.len();
+            "next-tab" | "previous-tab" if !self.win.tabs.is_empty() => {
+                let n = self.win.tabs.len();
                 let next = if name == "next-tab" { (active + 1) % n } else { (active + n - 1) % n };
                 self.select(next);
             }
@@ -3023,26 +3265,14 @@ impl App {
     }
 
     fn tab_action(&mut self, index: usize, name: &str) {
-        let Some(tab) = self.tabs.get_mut(index) else {
+        let Some(tab) = self.win.tabs.get_mut(index) else {
             return;
         };
         match name {
             "reconnect" if tab.state == State::Closed => tab.reconnect(),
             "disconnect" if tab.state != State::Closed => tab.disconnect(&tr!("Disconnected.")),
-            "clone" => {
-                let target = tab.target.clone();
-                let session = tab.session.as_ref().and_then(|p| self.store.sessions.iter().find(|s| s.path() == *p)).cloned();
-                // A logged-in SSH2 shell clones as a new channel on its connection.
-                let via = tab.link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
-                let cipher = via.as_ref().map(|_| tab.cipher.clone());
-                // The connection's forwards belong to the original tab; a clone that later
-                // reconnects on its own must not try to bind the same ports.
-                let target = if via.is_some() { Target { forwards: Vec::new(), ..target } } else { target };
-                self.open_tab_via(target, session.as_ref(), via);
-                if let (Some(tab), Some(cipher)) = (self.tabs.last_mut(), cipher) {
-                    tab.cipher = cipher;
-                }
-            }
+            "clone" => self.clone_tab(index, false),
+            "clone-new-window" => self.clone_tab(index, true),
             "sftp" | "sftp-gui" if tab.target.protocol == Protocol::Ssh2 => {
                 let target = Target { sftp: true, files: name == "sftp-gui", ..tab.target.clone() };
                 // Reuse the shell's connection when it is up: no second login.
@@ -3051,7 +3281,7 @@ impl App {
                 let (color, cipher) = (tab.color.clone(), via.as_ref().map(|_| tab.cipher.clone()));
                 let shell = (!tab.target.sftp).then_some(tab.id);
                 self.open_tab_via(target, None, via);
-                if let Some(tab) = self.tabs.last_mut() {
+                if let Some(tab) = self.win.tabs.last_mut() {
                     tab.color = color;
                     tab.cipher = cipher.unwrap_or_default();
                     // A file browser follows the folder of the shell it came from.
@@ -3061,35 +3291,35 @@ impl App {
                     }
                 }
                 // Look up where the shell is now, as after an Enter.
-                if let Some(shell) = self.tabs.get_mut(index).filter(|_| shell.is_some()) {
+                if let Some(shell) = self.win.tabs.get_mut(index).filter(|_| shell.is_some()) {
                     shell.enter_at = Some(Instant::now());
                 }
             }
             "group-new" | "group-prev" | "group-next" => {
-                let group = self.tabs[index].group;
-                self.tabs[index].group = match name {
-                    "group-new" => group_count(&self.tabs) + 1,
+                let group = self.win.tabs[index].group;
+                self.win.tabs[index].group = match name {
+                    "group-new" => group_count(&self.win.tabs) + 1,
                     "group-prev" => group.saturating_sub(1),
                     _ => group + 1,
                 };
-                compact_groups(&mut self.tabs);
+                compact_groups(&mut self.win.tabs);
                 self.select(index);
             }
             // A tab dragged onto another group's tab strip.
             _ if name.starts_with("group-to-") => {
-                let Some(group) = name["group-to-".len()..].parse().ok().filter(|g| *g < group_count(&self.tabs)) else { return };
-                self.tabs[index].group = group;
-                compact_groups(&mut self.tabs);
+                let Some(group) = name["group-to-".len()..].parse().ok().filter(|g| *g < group_count(&self.win.tabs)) else { return };
+                self.win.tabs[index].group = group;
+                compact_groups(&mut self.win.tabs);
                 self.select(index);
             }
             // Not while a dialog is tied to a tab by its position.
-            _ if name.starts_with("move-to-") && self.dialog_tab.is_none() && self.editing_tab.is_none() && self.renaming_tab.is_none() => {
+            _ if name.starts_with("move-to-") && self.win.dialog_tab.is_none() && self.win.editing_tab.is_none() && self.win.renaming_tab.is_none() => {
                 let spot = &name["move-to-".len()..];
                 let (spot, after) = spot.strip_suffix("-after").map_or((spot, false), |s| (s, true));
-                let Some(to) = spot.parse().ok().filter(|t| *t < self.tabs.len() && *t != index) else { return };
-                let active = self.tabs[self.active].id;
-                let at = move_tab(&mut self.tabs, index, to, after);
-                self.active = self.tabs.iter().position(|t| t.id == active).unwrap_or(at);
+                let Some(to) = spot.parse().ok().filter(|t| *t < self.win.tabs.len() && *t != index) else { return };
+                let active = self.win.tabs[self.win.active].id;
+                let at = move_tab(&mut self.win.tabs, index, to, after);
+                self.win.active = self.win.tabs.iter().position(|t| t.id == active).unwrap_or(at);
                 self.select(at);
             }
             "tunnels" => {
@@ -3120,18 +3350,18 @@ impl App {
                 }
             }
             "move-left" | "move-right"
-                if self.dialog_tab.is_none() && self.editing_tab.is_none() && self.renaming_tab.is_none() =>
+                if self.win.dialog_tab.is_none() && self.win.editing_tab.is_none() && self.win.renaming_tab.is_none() =>
             {
                 let other = match name {
                     "move-left" => index.checked_sub(1),
-                    _ => Some(index + 1).filter(|i| *i < self.tabs.len()),
+                    _ => Some(index + 1).filter(|i| *i < self.win.tabs.len()),
                 };
                 if let Some(other) = other {
-                    self.tabs.swap(index, other);
-                    if self.active == index {
-                        self.active = other;
-                    } else if self.active == other {
-                        self.active = index;
+                    self.win.tabs.swap(index, other);
+                    if self.win.active == index {
+                        self.win.active = other;
+                    } else if self.win.active == other {
+                        self.win.active = index;
                     }
                 }
             }
@@ -3144,29 +3374,29 @@ impl App {
         let (cmd, ctrl) = if cfg!(target_os = "macos") { (control, meta) } else { (false, control) };
         let mods = Mods { ctrl, alt, shift };
         if input::is_quick_open(text, mods, cmd) {
-            self.want_quick_open = true;
+            self.win.want_quick_open = true;
             return true;
         }
         if let Some(name) = input::mac_command(text, mods, cmd) {
-            self.pending_menus.push(name.to_string());
+            self.win.pending_menus.push(name.to_string());
             return true;
         }
         // Mapped keys (the session's map first, then the global one) do their action instead.
         if let Some(name) = input::key_name(text, mods)
-            && self.tabs.get(self.active).is_none_or(|t| t.transfer.is_none() && t.lock.is_none())
+            && self.win.tabs.get(self.win.active).is_none_or(|t| t.transfer.is_none() && t.lock.is_none())
         {
-            let mapped = self
+            let mapped = self.win
                 .tabs
-                .get(self.active)
+                .get(self.win.active)
                 .and_then(|t| t.key_map.iter().find(|(key, ..)| *key == name))
-                .or_else(|| self.key_map.iter().find(|(key, ..)| *key == name))
+                .or_else(|| self.win.key_map.iter().find(|(key, ..)| *key == name))
                 .map(|(_, kind, action)| (*kind, action.clone()));
             if let Some((kind, action)) = mapped {
                 self.run_action(kind, &action);
                 return true;
             }
         }
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.win.tabs.get_mut(self.win.active) else {
             return false;
         };
         if tab.state == State::Closed && (text == "\n" || text == "\r") && !alt && !control {
@@ -3211,14 +3441,14 @@ impl App {
                 tab.terminal.scroll(Scroll::PageDown);
                 tab.dirty = true;
             }
-            KeyAction::NextTab => self.select((self.active + 1) % self.tabs.len()),
-            KeyAction::PreviousTab => self.select((self.active + self.tabs.len() - 1) % self.tabs.len()),
+            KeyAction::NextTab => self.select((self.win.active + 1) % self.win.tabs.len()),
+            KeyAction::PreviousTab => self.select((self.win.active + self.win.tabs.len() - 1) % self.win.tabs.len()),
             KeyAction::SelectTab(n) => {
-                if n < self.tabs.len() {
+                if n < self.win.tabs.len() {
                     self.select(n);
                 }
             }
-            KeyAction::FullScreen => self.toggle_full_screen = true,
+            KeyAction::FullScreen => self.win.toggle_full_screen = true,
             KeyAction::Send(bytes) => {
                 // Typing stops a paced paste (e.g. one stuck waiting for a prompt).
                 if tab.pacer.take().is_some() {
@@ -3235,7 +3465,7 @@ impl App {
 
     /// A pacer for `text` when Global Options sets send delays or a prompt.
     fn pacer(&self, text: &str) -> Option<input::Pacer> {
-        let o = &self.options;
+        let o = &self.shared.options;
         input::Pacer::new(text, o.send_char_delay_ms, o.send_line_delay_ms, &o.send_wait_prompt)
     }
 
@@ -3243,8 +3473,8 @@ impl App {
     /// connected tab with Send Input to All Tabs on. False if nothing took it.
     fn send_input(&mut self, bytes: Vec<u8>) -> bool {
         let mut sent = false;
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
-            if (self.send_to_all || i == self.active) && tab.state == State::Connected && tab.lock.is_none() {
+        for (i, tab) in self.win.tabs.iter_mut().enumerate() {
+            if (self.win.send_to_all || i == self.win.active) && tab.state == State::Connected && tab.lock.is_none() {
                 if let Some(recorder) = tab.recorder.as_mut() {
                     recorder.input(&bytes);
                 }
@@ -3261,7 +3491,7 @@ impl App {
 
     /// RDP: the active tab's input to its helper, while it shows a desktop.
     fn rdp_input(&self) -> Option<(&rdp::Input, &rdp::Desktop)> {
-        let tab = self.tabs.get(self.active)?;
+        let tab = self.win.tabs.get(self.win.active)?;
         Some((tab.rdp.as_ref()?, tab.screen.as_ref()?))
     }
 
@@ -3276,13 +3506,13 @@ impl App {
     /// RDP: offer the local clipboard's text, or else its picture, to the
     /// active tab's server, unless it is what was last passed either way.
     fn rdp_offer_clipboard(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|tab| tab.screen.is_some()) else {
+        let Some(tab) = self.win.tabs.get_mut(self.win.active).filter(|tab| tab.screen.is_some()) else {
             return;
         };
         let Some(input) = tab.rdp.as_ref() else {
             return;
         };
-        let Some(clipboard) = self.clipboard.as_mut() else {
+        let Some(clipboard) = self.win.clipboard.as_mut() else {
             return;
         };
         match clipboard.get_text() {
@@ -3334,7 +3564,7 @@ impl App {
         let PhysicalKey::Code(code) = event.physical_key else {
             return ours;
         };
-        let tab = &mut self.tabs[self.active];
+        let tab = &mut self.win.tabs[self.win.active];
         let Some(input) = tab.rdp.as_ref().filter(|_| !(event.repeat && modifier)) else {
             return ours;
         };
@@ -3360,7 +3590,7 @@ impl App {
         let Some((input, desktop)) = self.rdp_input() else {
             return false;
         };
-        let at = |v: f32, size: u16| (v * self.scale).clamp(0.0, size.saturating_sub(1) as f32) as u16;
+        let at = |v: f32, size: u16| (v * self.win.scale).clamp(0.0, size.saturating_sub(1) as f32) as u16;
         let _ = input.send(ToHelper::MouseMove { x: at(x, desktop.width), y: at(y, desktop.height) });
         let button = match button {
             0 => rdp::BUTTON_LEFT,
@@ -3376,7 +3606,7 @@ impl App {
 
     /// The dock's vertical tab labels, for the window's scale and the interface font size.
     fn draw_dock_labels(&self, ui: &MainWindow) {
-        let px = 11.0 * self.scale * self.options.ui_scale();
+        let px = 11.0 * self.win.scale * self.shared.options.ui_scale();
         ui.set_dock_label_sessions(dock_label(&tr!("Session Manager"), px));
         ui.set_dock_label_active(dock_label(&tr!("Active Sessions"), px));
         ui.set_dock_label_commands(dock_label(&tr!("Command Manager"), px));
@@ -3386,20 +3616,20 @@ impl App {
     /// The panes to show in a `w` x `h` terminal area.
     fn layout_panes(&self, (w, h): (f32, f32)) -> Vec<Pane> {
         let full = [0.0, 0.0, w, h];
-        match self.layout {
-            _ if self.tabs.is_empty() => Vec::new(),
-            Layout::Tabs if group_count(&self.tabs) > 1 => group_rects(group_count(&self.tabs), w, h)
+        match self.win.layout {
+            _ if self.win.tabs.is_empty() => Vec::new(),
+            Layout::Tabs if group_count(&self.win.tabs) > 1 => group_rects(group_count(&self.win.tabs), w, h)
                 .into_iter()
                 .enumerate()
-                .filter_map(|(g, r)| Some(Pane { tab: shown_in(&self.tabs, g)?, tile: r, image: r, zoom: [1.0; 2] }))
+                .filter_map(|(g, r)| Some(Pane { tab: shown_in(&self.win.tabs, g)?, tile: r, image: r, zoom: [1.0; 2] }))
                 .collect(),
-            Layout::Tabs => vec![Pane { tab: self.active, tile: full, image: full, zoom: [1.0; 2] }],
-            Layout::Columns | Layout::Rows => tile_rects(self.tabs.len(), w, h, self.layout == Layout::Columns)
+            Layout::Tabs => vec![Pane { tab: self.win.active, tile: full, image: full, zoom: [1.0; 2] }],
+            Layout::Columns | Layout::Rows => tile_rects(self.win.tabs.len(), w, h, self.win.layout == Layout::Columns)
                 .into_iter()
                 .enumerate()
                 .map(|(tab, t)| {
                     // The title bar, 17px at the default interface font size, and its top border.
-                    let title = 1.0 + 17.0 * self.options.ui_scale();
+                    let title = 1.0 + 17.0 * self.shared.options.ui_scale();
                     let image = [t[0] + 1.0, t[1] + title, (t[2] - 2.0).max(1.0), (t[3] - title - 1.0).max(1.0)];
                     Pane { tab, tile: t, image, zoom: [1.0; 2] }
                 })
@@ -3411,16 +3641,16 @@ impl App {
     /// the active pane's image, or None for a press on a tile's title bar.
     fn pane_point(&mut self, kind: i32, x: f32, y: f32) -> Option<(f32, f32)> {
         if kind == 0
-            && let Some(pane) = self.panes.iter().find(|p| contains(p.tile, x, y)).copied()
+            && let Some(pane) = self.win.panes.iter().find(|p| contains(p.tile, x, y)).copied()
         {
-            if pane.tab != self.active {
+            if pane.tab != self.win.active {
                 self.select(pane.tab);
             }
             if !contains(pane.image, x, y) {
                 return None;
             }
         }
-        let pane = self.panes.iter().find(|p| p.tab == self.active)?;
+        let pane = self.win.panes.iter().find(|p| p.tab == self.win.active)?;
         Some(((x - pane.image[0]) / pane.zoom[0], (y - pane.image[1]) / pane.zoom[1]))
     }
 
@@ -3432,8 +3662,8 @@ impl App {
             return;
         }
         let (cw, ch) = self.logical_cell();
-        let mouse = &mut self.mouse;
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.lock.is_none()) else {
+        let mouse = &mut self.win.mouse;
+        let Some(tab) = self.win.tabs.get_mut(self.win.active).filter(|t| t.lock.is_none()) else {
             return;
         };
         let (cols, rows) = tab.terminal.size();
@@ -3514,12 +3744,12 @@ impl App {
         }
         if kind == 1 && held == Some(0) && let Some(text) = tab.terminal.selection_text() {
             self.set_primary(text);
-            if self.options.copy_on_select {
+            if self.shared.options.copy_on_select {
                 self.copy();
             }
         }
         if kind == 0 && button == Some(2) {
-            if self.options.paste_on_middle_click {
+            if self.shared.options.paste_on_middle_click {
                 self.paste();
             } else if let Some(text) = self.primary_text() {
                 self.paste_checked(text);
@@ -3530,12 +3760,12 @@ impl App {
     /// Change the terminal font size by `steps` points (6 to 48), applied to
     /// every tab and saved like Global Options.
     fn zoom(&mut self, steps: f32) {
-        let size = (self.options.font_points + steps).clamp(6.0, 48.0);
-        if size != self.options.font_points {
-            self.options.font_points = size;
-            self.renderer.set_px((size * PX_PER_POINT * self.scale.max(0.5)).round());
+        let size = (self.shared.options.font_points + steps).clamp(6.0, 48.0);
+        if size != self.shared.options.font_points {
+            self.shared.options.font_points = size;
+            self.win.renderer.set_px((size * PX_PER_POINT * self.win.scale.max(0.5)).round());
             self.save_options();
-            for tab in &mut self.tabs {
+            for tab in &mut self.win.tabs {
                 tab.dirty = true;
             }
             self.notify(tr!("Font size {}", size));
@@ -3544,12 +3774,12 @@ impl App {
 
     /// The wheel acts on the pane under the pointer, active or not.
     fn on_scroll(&mut self, delta_y: f32, x: f32, y: f32, mods: Mods) -> bool {
-        let target = self.panes.iter().find(|p| contains(p.tile, x, y)).map_or(self.active, |p| p.tab);
-        if target != self.active && self.tabs.get(target).is_some_and(|t| t.screen.is_some()) {
+        let target = self.win.panes.iter().find(|p| contains(p.tile, x, y)).map_or(self.win.active, |p| p.tab);
+        if target != self.win.active && self.win.tabs.get(target).is_some_and(|t| t.screen.is_some()) {
             // An RDP desktop takes the wheel only while it has the keyboard.
             return true;
         }
-        if let Some((input, _)) = self.rdp_input().filter(|_| target == self.active) {
+        if let Some((input, _)) = self.rdp_input().filter(|_| target == self.win.active) {
             // RDP counts 120 per notch, like Windows; positive is away from the user.
             let delta = (delta_y / WHEEL_NOTCH * 120.0).round().clamp(-255.0, 255.0) as i16;
             if delta != 0 {
@@ -3559,15 +3789,15 @@ impl App {
         }
         if mods.ctrl {
             // Ctrl+wheel: font size, one point per notch.
-            self.mouse.zoom_accum += delta_y / WHEEL_NOTCH;
-            let steps = self.mouse.zoom_accum.trunc();
-            self.mouse.zoom_accum -= steps;
+            self.win.mouse.zoom_accum += delta_y / WHEEL_NOTCH;
+            let steps = self.win.mouse.zoom_accum.trunc();
+            self.win.mouse.zoom_accum -= steps;
             self.zoom(steps);
             return true;
         }
         let (_, ch) = self.logical_cell();
-        let mouse = &mut self.mouse;
-        let Some(tab) = self.tabs.get_mut(target) else {
+        let mouse = &mut self.win.mouse;
+        let Some(tab) = self.win.tabs.get_mut(target) else {
             return false;
         };
         mouse.scroll_accum += delta_y / ch;
@@ -3615,53 +3845,53 @@ impl App {
     /// Periodic work: drain sessions, raise prompts, fit the grid, repaint, refresh chrome.
     /// The pointer came to rest on a tab, or left it.
     fn tab_hover(&mut self, index: usize, hovered: bool, x: f32, y: f32) {
-        let Some(id) = self.tabs.get(index).map(|t| t.id) else {
+        let Some(id) = self.win.tabs.get(index).map(|t| t.id) else {
             return;
         };
         if hovered {
-            self.hover_tab = Some((id, Instant::now(), x, y));
-        } else if self.hover_tab.is_some_and(|h| h.0 == id) {
-            self.hover_tab = None;
+            self.win.hover_tab = Some((id, Instant::now(), x, y));
+        } else if self.win.hover_tab.is_some_and(|h| h.0 == id) {
+            self.win.hover_tab = None;
         }
     }
 
     /// Tab hover preview: a small picture of the tab the pointer rests on,
     /// under that tab, while the tab itself is not on screen.
     fn show_tab_preview(&mut self, ui: &MainWindow, now: Instant) {
-        let rested = self.hover_tab.filter(|h| now.duration_since(h.1) >= PREVIEW_REST && ui.get_dialog() == DIALOG_NONE);
-        let hidden = rested.and_then(|h| Some((self.tabs.iter().position(|t| t.id == h.0)?, h))).filter(|(i, _)| !self.panes.iter().any(|p| p.tab == *i));
+        let rested = self.win.hover_tab.filter(|h| now.duration_since(h.1) >= PREVIEW_REST && ui.get_dialog() == DIALOG_NONE);
+        let hidden = rested.and_then(|h| Some((self.win.tabs.iter().position(|t| t.id == h.0)?, h))).filter(|(i, _)| !self.win.panes.iter().any(|p| p.tab == *i));
         let Some((index, (id, _, x, y))) = hidden else {
-            if self.preview.take().is_some() {
+            if self.win.preview.take().is_some() {
                 ui.set_tab_preview_visible(false);
             }
             return;
         };
-        if self.preview.as_ref().is_some_and(|p| p.0 == id && now.duration_since(p.1) < PREVIEW_REFRESH) {
+        if self.win.preview.as_ref().is_some_and(|p| p.0 == id && now.duration_since(p.1) < PREVIEW_REFRESH) {
             return;
         }
-        let width = PREVIEW_WIDTH * self.options.ui_scale();
-        let Some((w, h, rgb)) = self.tab_picture(index, (width * self.scale).round() as usize) else {
-            if self.preview.take().is_some() {
+        let width = PREVIEW_WIDTH * self.shared.options.ui_scale();
+        let Some((w, h, rgb)) = self.tab_picture(index, (width * self.win.scale).round() as usize) else {
+            if self.win.preview.take().is_some() {
                 ui.set_tab_preview_visible(false);
             }
             return;
         };
         // Only a changed picture is handed to the window.
-        if self.preview.as_ref().is_none_or(|p| p.0 != id || p.2 != rgb) {
+        if self.win.preview.as_ref().is_none_or(|p| p.0 != id || p.2 != rgb) {
             ui.set_tab_preview_image(Image::from_rgb8(SharedPixelBuffer::clone_from_slice(&rgb, w as u32, h as u32)));
-            ui.set_tab_preview_title(self.tabs[index].title().into());
-            ui.set_tab_preview_width(w as f32 / self.scale.max(0.5));
+            ui.set_tab_preview_title(self.win.tabs[index].title().into());
+            ui.set_tab_preview_width(w as f32 / self.win.scale.max(0.5));
             ui.set_tab_preview_x(x);
             ui.set_tab_preview_y(y);
             ui.set_tab_preview_visible(true);
         }
-        self.preview = Some((id, now, rgb));
+        self.win.preview = Some((id, now, rgb));
     }
 
     /// A tab's screen scaled down to at most `width` pixels wide, as (width,
     /// height, RGB). None for a tab with no picture to show.
     fn tab_picture(&mut self, index: usize, width: usize) -> Option<(usize, usize, Vec<u8>)> {
-        let tab = &self.tabs[index];
+        let tab = &self.win.tabs[index];
         // A file browser draws its own lists, and hidden output stays hidden.
         if tab.files.is_some() || tab.lock.as_ref().is_some_and(|(_, hide)| *hide) {
             return None;
@@ -3677,9 +3907,9 @@ impl App {
             // The terminal as it would be drawn, at its own size.
             None => {
                 let (cols, lines) = tab.terminal.size();
-                let (w, h) = (cols * self.renderer.cell_w, lines * self.renderer.cell_h);
+                let (w, h) = (cols * self.win.renderer.cell_w, lines * self.win.renderer.cell_h);
                 let mut full = vec![0; w * h * 4];
-                self.renderer.render(&tab.terminal, &tab.keyword_set, false, &mut full, w, h);
+                self.win.renderer.render(&tab.terminal, &tab.keyword_set, false, &mut full, w, h);
                 (w, h, 4, full)
             }
         };
@@ -3693,24 +3923,20 @@ impl App {
 
     fn tick(&mut self, ui: &MainWindow) {
         let now = Instant::now();
-        if let Some(names) = self.wsl_list.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            self.wsl_list = None;
-            ui.set_wsl_distros(ModelRc::new(VecModel::from(names.into_iter().map(SharedString::from).collect::<Vec<_>>())));
-        }
         if let Some(note) = crate::gitsync::take_note() {
             self.notify(note);
         }
         // Host-controlled printing.
-        for i in 0..self.tabs.len() {
-            for job in std::mem::take(&mut self.tabs[i].print_jobs) {
+        for i in 0..self.win.tabs.len() {
+            for job in std::mem::take(&mut self.win.tabs[i].print_jobs) {
                 let text = match job {
-                    crate::print::Job::Screen => self.tabs[i].terminal.screen_text(),
+                    crate::print::Job::Screen => self.win.tabs[i].terminal.screen_text(),
                     crate::print::Job::Text(bytes) => crate::log::plain_text(&bytes),
                 };
                 self.print(&text);
             }
         }
-        for tab in &mut self.tabs {
+        for tab in &mut self.win.tabs {
             let Some(mut pacer) = tab.pacer.take() else { continue };
             if tab.state != State::Connected {
                 continue;
@@ -3725,15 +3951,15 @@ impl App {
                 tab.pacer = Some(pacer);
             }
         }
-        self.send_to_all = ui.get_send_to_all();
-        if std::mem::take(&mut self.want_quick_open) && ui.get_dialog() == DIALOG_NONE {
+        self.win.send_to_all = ui.get_send_to_all();
+        if std::mem::take(&mut self.win.want_quick_open) && ui.get_dialog() == DIALOG_NONE {
             self.quick_open(ui);
         }
-        if std::mem::take(&mut self.toggle_full_screen) {
+        if std::mem::take(&mut self.win.toggle_full_screen) {
             ui.set_view_full_screen(!ui.get_view_full_screen());
         }
         if ui.get_dialog() == DIALOG_NONE
-            && let Some((tab, job, target)) = self.tabs.iter_mut().find_map(|t| {
+            && let Some((tab, job, target)) = self.win.tabs.iter_mut().find_map(|t| {
                 let id = t.id;
                 t.files.as_mut()?.question().map(|(job, target)| (id, job, target))
             })
@@ -3743,9 +3969,9 @@ impl App {
             ui.set_confirm_checked(false);
         }
         if ui.get_dialog() == DIALOG_NONE
-            && let Some(text) = self.pending_paste.take()
+            && let Some(text) = self.win.pending_paste.take()
         {
-            let message = match self.send_to_all {
+            let message = match self.win.send_to_all {
                 true => tr!("These {} lines will be pasted into every connected tab. Change them first if needed.", paste_lines(&text)),
                 false => tr!("These {} lines will be pasted. Change them first if needed.", paste_lines(&text)),
             };
@@ -3755,42 +3981,42 @@ impl App {
         }
         // Session Options' Cancel is not reported: drop its tab link once it is closed,
         // or tab moves stay blocked.
-        if self.editing_tab.is_some() && ui.get_dialog() != DIALOG_SESSION_OPTIONS {
-            self.editing_tab = None;
+        if self.win.editing_tab.is_some() && ui.get_dialog() != DIALOG_SESSION_OPTIONS {
+            self.win.editing_tab = None;
         }
         // Find highlights last only while the find bar is open.
         if !ui.get_find_open()
-            && self.renderer.set_find(None)
-            && let Some(tab) = self.tabs.get_mut(self.active)
+            && self.win.renderer.set_find(None)
+            && let Some(tab) = self.win.tabs.get_mut(self.win.active)
         {
             tab.dirty = true;
         }
         self.serve_scripts(ui);
-        for name in std::mem::take(&mut self.pending_menus) {
+        for name in std::mem::take(&mut self.win.pending_menus) {
             self.action(&name, ui);
         }
         // The Button Bar shows the active session's named bar.
-        let bar = self.tabs.get(self.active).map_or_else(|| self.idle_bar.clone(), |t| t.button_bar.clone());
-        if self.shown_bar.as_ref() != Some(&bar) {
-            self.shown_bar = Some(bar);
+        let bar = self.win.tabs.get(self.win.active).map_or_else(|| self.win.idle_bar.clone(), |t| t.button_bar.clone());
+        if self.win.shown_bar.as_ref() != Some(&bar) {
+            self.win.shown_bar = Some(bar);
             self.show_buttons(ui);
         }
         // The title bar follows the theme once the window exists.
-        if self.window_theme != Some(self.options.theme) && set_window_theme(ui, self.options.theme, self.window_theme.is_some()) {
-            self.window_theme = Some(self.options.theme);
+        if self.win.window_theme != Some(self.shared.options.theme) && set_window_theme(ui, self.shared.options.theme, self.win.window_theme.is_some()) {
+            self.win.window_theme = Some(self.shared.options.theme);
         }
         self.keygen_done(ui);
-        if update_due(self.options.check_updates, self.update_check.is_some(), Instant::now(), self.next_update_check) {
-            self.next_update_check = Instant::now() + UPDATE_RETRY;
+        if update_due(self.shared.options.check_updates, self.shared.update_check.is_some(), Instant::now(), self.shared.next_update_check) {
+            self.shared.next_update_check = Instant::now() + UPDATE_RETRY;
             self.check_updates(ui, false);
         }
         self.update_done(ui);
         self.install_done(ui);
         self.git_download_done(ui);
-        self.python_download_done();
+        // `python_download` is driven by Hub::tick across all windows.
         let finished: Vec<(String, Result<bool, String>)> = {
             let mut done = Vec::new();
-            self.uploads.retain(|(host, rx)| match rx.try_recv() {
+            self.win.uploads.retain(|(host, rx)| match rx.try_recv() {
                 Ok(result) => {
                     done.push((host.clone(), result));
                     false
@@ -3809,46 +4035,46 @@ impl App {
         }
         // Passwords and key passphrases to save once logged in; they wait for
         // the master password when needed (see `save_waiting_secrets`).
-        for tab in &mut self.tabs {
+        for tab in &mut self.win.tabs {
             if let Some(password) = tab.password_to_save.take() {
-                self.secrets_waiting.push(WaitingSecret::Session { tab: tab.id, password });
+                self.win.secrets_waiting.push(WaitingSecret::Session { tab: tab.id, password });
             }
             if let (Some(path), Some(passphrase)) = (tab.target.key_path.clone(), tab.passphrase_to_save.take()) {
-                self.secrets_waiting.push(WaitingSecret::Key { tab: tab.id, path, passphrase });
+                self.win.secrets_waiting.push(WaitingSecret::Key { tab: tab.id, path, passphrase });
             }
         }
         self.save_waiting_secrets(ui);
-        let ready: Vec<(Target, ssh::PromptKind, String)> = self
+        let ready: Vec<(Target, ssh::PromptKind, String)> = self.win
             .tabs
             .iter_mut()
             .flat_map(|t| std::mem::take(&mut t.secrets_ready).into_iter().map(|(k, s)| (t.target.clone(), k, s)).collect::<Vec<_>>())
             .collect();
         for (target, kind, secret) in ready {
             if let Some(key) = secret_key(&target, kind) {
-                self.secrets.insert(key, secret);
+                self.shared.secrets.insert(key, secret);
             }
         }
-        if !self.secrets.is_empty() {
-            for tab in &mut self.tabs {
-                remember(&mut tab.target, &self.secrets);
+        if !self.shared.secrets.is_empty() {
+            for tab in &mut self.win.tabs {
+                remember(&mut tab.target, &self.shared.secrets);
             }
         }
         let picked: Vec<(usize, String)> =
-            self.tabs.iter_mut().enumerate().filter_map(|(i, t)| t.credential_to_link.take().map(|c| (i, c))).collect();
+            self.win.tabs.iter_mut().enumerate().filter_map(|(i, t)| t.credential_to_link.take().map(|c| (i, c))).collect();
         for (i, name) in picked {
             self.link_credential(i, &name);
         }
-        let on_screen: Vec<usize> = self.panes.iter().map(|p| p.tab).collect();
+        let on_screen: Vec<usize> = self.win.panes.iter().map(|p| p.tab).collect();
         let mut host_copied = None;
         let mut open_failed = None;
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
+        for (i, tab) in self.win.tabs.iter_mut().enumerate() {
             if on_screen.contains(&i) {
                 tab.connect_if_deferred();
             }
             tab.poll();
             tab.terminal.tidy(now);
             if let Some(text) = tab.terminal.take_clipboard()
-                && let Some(clipboard) = self.clipboard.as_mut()
+                && let Some(clipboard) = self.win.clipboard.as_mut()
                 && clipboard.set_text(text.clone()).is_ok()
             {
                 host_copied = Some((tab.title(), text.chars().count()));
@@ -3862,13 +4088,13 @@ impl App {
             if std::mem::take(&mut tab.fresh_output) && !on_screen.contains(&i) {
                 tab.unseen = true;
             }
-            tab.auto_reconnect(self.options.auto_reconnect, now);
+            tab.auto_reconnect(self.shared.options.auto_reconnect, now);
             if std::mem::take(&mut tab.rang) {
-                let flash = match self.options.bell {
+                let flash = match self.shared.options.bell {
                     config::Bell::Visual => true,
                     // At most a few beeps a second, however many BELs arrive.
-                    config::Bell::Sound if self.last_beep.is_none_or(|t| now - t > BEEP_GAP) => {
-                        self.last_beep = Some(now);
+                    config::Bell::Sound if self.win.last_beep.is_none_or(|t| now - t > BEEP_GAP) => {
+                        self.win.last_beep = Some(now);
                         !beep()
                     }
                     config::Bell::Sound | config::Bell::Off => false,
@@ -3878,12 +4104,12 @@ impl App {
                 }
             }
             if let Some(text) = tab.remote_copy.take()
-                && let Some(clipboard) = self.clipboard.as_mut()
+                && let Some(clipboard) = self.win.clipboard.as_mut()
             {
                 let _ = clipboard.set_text(text);
             }
             if let Some((width, height, rgba)) = tab.remote_image.take()
-                && let Some(clipboard) = self.clipboard.as_mut()
+                && let Some(clipboard) = self.win.clipboard.as_mut()
             {
                 let image = arboard::ImageData { width: width as usize, height: height as usize, bytes: rgba.into() };
                 let _ = clipboard.set_image(image);
@@ -3899,7 +4125,7 @@ impl App {
         // File browsers follow their shell's folder: as the shell reports it
         // (OSC 7), else looked up on the server soon after each Enter.
         let now = Instant::now();
-        let shells: Vec<(u64, Option<String>, Option<ssh::Link>, bool)> = self
+        let shells: Vec<(u64, Option<String>, Option<ssh::Link>, bool)> = self.win
             .tabs
             .iter_mut()
             .map(|t| {
@@ -3910,7 +4136,7 @@ impl App {
                 (t.id, t.terminal.cwd.clone(), t.link.clone(), due)
             })
             .collect();
-        for tab in &mut self.tabs {
+        for tab in &mut self.win.tabs {
             let (Some(shell), Some(files)) = (tab.follows, tab.files.as_mut()) else { continue };
             let Some((_, reported, link, due)) = shells.iter().find(|s| s.0 == shell) else { continue };
             if let Some(folder) = reported {
@@ -3933,9 +4159,9 @@ impl App {
             }
         }
         // Server load, read for the active tab only.
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
-            let wanted = i == self.active
-                && self.options.server_load
+        for (i, tab) in self.win.tabs.iter_mut().enumerate() {
+            let wanted = i == self.win.active
+                && self.shared.options.server_load
                 && tab.state == State::Connected
                 && tab.target.protocol == Protocol::Ssh2
                 && !tab.target.sftp
@@ -3961,76 +4187,76 @@ impl App {
         if let Some(e) = open_failed {
             self.notify(e);
         }
-        ui.set_tunnel_count(self.tabs.iter().filter(|t| t.target.tunnels && t.state == State::Connected).count() as i32);
+        ui.set_tunnel_count(self.win.tabs.iter().filter(|t| t.target.tunnels && t.state == State::Connected).count() as i32);
         self.raise_prompt(ui);
-        if self.tabs.get_mut(self.active).is_some_and(|tab| std::mem::take(&mut tab.clip_check)) {
+        if self.win.tabs.get_mut(self.win.active).is_some_and(|tab| std::mem::take(&mut tab.clip_check)) {
             self.rdp_offer_clipboard();
         }
 
         // View > Show Control Characters belongs to the active tab.
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            if tab.id == self.controls_tab {
+        if let Some(tab) = self.win.tabs.get_mut(self.win.active) {
+            if tab.id == self.win.controls_tab {
                 tab.show_controls = ui.get_show_controls();
             } else {
-                self.controls_tab = tab.id;
+                self.win.controls_tab = tab.id;
                 ui.set_show_controls(tab.show_controls);
             }
         }
         // View > Hex View follows the active tab's received bytes.
         if ui.get_hex_view() {
-            let shown = self.tabs.get(self.active).map_or((u64::MAX, 0), |t| (t.id, t.received_total));
-            if shown != self.hex_shown {
-                self.hex_shown = shown;
-                let lines = self.tabs.get(self.active).map(|t| hex_lines(&t.received, t.received_total)).unwrap_or_default();
+            let shown = self.win.tabs.get(self.win.active).map_or((u64::MAX, 0), |t| (t.id, t.received_total));
+            if shown != self.win.hex_shown {
+                self.win.hex_shown = shown;
+                let lines = self.win.tabs.get(self.win.active).map(|t| hex_lines(&t.received, t.received_total)).unwrap_or_default();
                 let lines: Vec<SharedString> = lines.into_iter().map(SharedString::from).collect();
                 ui.set_hex_lines(ModelRc::new(VecModel::from(lines)));
             }
         } else {
-            self.hex_shown = (u64::MAX, 0);
+            self.win.hex_shown = (u64::MAX, 0);
         }
         // Minimised: nothing is drawn, and RDP desktops keep their size rather
         // than following the empty pane.
         if ui.window().is_minimized() {
-            self.repaint_all = true;
+            self.win.repaint_all = true;
             return;
         }
-        if std::mem::take(&mut self.repaint_all) {
+        if std::mem::take(&mut self.win.repaint_all) {
             ui.set_repaint_all(!ui.get_repaint_all());
-            for tab in &mut self.tabs {
+            for tab in &mut self.win.tabs {
                 tab.dirty = true;
             }
         }
         // Tabs on the "follow the system" scheme repaint when the theme flips.
         let dark = ui.global::<crate::Theme>().get_dark();
         if crate::terminal::SYSTEM_DARK.swap(dark, std::sync::atomic::Ordering::Relaxed) != dark {
-            for tab in &mut self.tabs {
+            for tab in &mut self.win.tabs {
                 tab.dirty = true;
             }
         }
         // Fit each pane's grid to its area (physical pixels for a crisp image).
         let scale = ui.window().scale_factor();
-        if scale != self.scale {
-            self.scale = scale;
-            self.renderer.set_px((self.options.font_points * PX_PER_POINT * scale).round());
+        if scale != self.win.scale {
+            self.win.scale = scale;
+            self.win.renderer.set_px((self.shared.options.font_points * PX_PER_POINT * scale).round());
             self.draw_dock_labels(ui);
         }
         let area = (ui.get_term_width(), ui.get_term_height());
-        self.panes = self.layout_panes(area);
+        self.win.panes = self.layout_panes(area);
         let physical = |r: [f32; 4]| ((r[2] * scale).round().max(1.0) as usize, (r[3] * scale).round().max(1.0) as usize);
-        let active_area = self.panes.iter().find(|p| p.tab == self.active).map_or([0.0, 0.0, area.0, area.1], |p| p.image);
-        let resized = physical(active_area) != self.pixels;
-        self.pixels = physical(active_area);
+        let active_area = self.win.panes.iter().find(|p| p.tab == self.win.active).map_or([0.0, 0.0, area.0, area.1], |p| p.image);
+        let resized = physical(active_area) != self.win.pixels;
+        self.win.pixels = physical(active_area);
         let focused = ui.get_term_focused();
-        self.focused = focused;
+        self.win.focused = focused;
 
-        let (cell_w, cell_h) = (self.renderer.cell_w, self.renderer.cell_h);
-        let mut rows = Vec::with_capacity(self.panes.len());
+        let (cell_w, cell_h) = (self.win.renderer.cell_w, self.win.renderer.cell_h);
+        let mut rows = Vec::with_capacity(self.win.panes.len());
         let mut views = Vec::new();
-        self.pane_drawn.truncate(self.panes.len());
+        self.win.pane_drawn.truncate(self.win.panes.len());
         let mut fitted = Vec::new();
-        for (k, pane) in self.panes.iter().enumerate() {
+        for (k, pane) in self.win.panes.iter().enumerate() {
             let fit = physical(pane.image);
-            let tab = &mut self.tabs[pane.tab];
+            let tab = &mut self.win.tabs[pane.tab];
             let (mut cols, mut lines) = ((fit.0 / cell_w).max(2), (fit.1 / cell_h).max(2));
             // A fixed size (session or 80/132-column switch) is drawn whole and
             // scaled to fit the pane.
@@ -4071,9 +4297,9 @@ impl App {
                 tab.dirty = true;
             }
             // Only the active pane shows a focused cursor.
-            let drawn = (tab.id, pixels, focused && pane.tab == self.active);
-            let image = match self.pane_model.row_data(k) {
-                Some(row) if !tab.dirty && self.pane_drawn.get(k) == Some(&drawn) => row.image,
+            let drawn = (tab.id, pixels, focused && pane.tab == self.win.active);
+            let image = match self.win.pane_model.row_data(k) {
+                Some(row) if !tab.dirty && self.win.pane_drawn.get(k) == Some(&drawn) => row.image,
                 // A file browser draws its own lists over the pane.
                 _ if tab.files.is_some() => Image::default(),
                 // An RDP tab shows the remote desktop, 1:1 in physical pixels.
@@ -4093,15 +4319,15 @@ impl App {
                                 *px = Rgba8Pixel { r, g, b, a: 255 };
                             }
                         }
-                        None => self.renderer.render(&tab.terminal, &tab.keyword_set, drawn.2, buffer.make_mut_bytes(), pixels.0, pixels.1),
+                        None => self.win.renderer.render(&tab.terminal, &tab.keyword_set, drawn.2, buffer.make_mut_bytes(), pixels.0, pixels.1),
                     }
                     Image::from_rgba8(buffer)
                 }
             };
             tab.dirty = false;
-            match self.pane_drawn.get_mut(k) {
+            match self.win.pane_drawn.get_mut(k) {
                 Some(slot) => *slot = drawn,
-                None => self.pane_drawn.push(drawn),
+                None => self.win.pane_drawn.push(drawn),
             }
             // RDP: the desktop follows the pane's size (and the next connect
             // asks for it), once the size has stopped changing.
@@ -4122,36 +4348,36 @@ impl App {
             if let Some(files) = tab.files.as_mut() {
                 views.push(files.view(pane.tab, pane.image));
             }
-            let titled = self.layout != Layout::Tabs;
+            let titled = self.win.layout != Layout::Tabs;
             let title = if titled { tab.title().into() } else { SharedString::new() };
-            rows.push(PaneData { x, y, width, height, image, title, titled, active: pane.tab == self.active });
+            rows.push(PaneData { x, y, width, height, image, title, titled, active: pane.tab == self.win.active });
         }
         for (k, pane) in fitted {
-            self.panes[k] = pane;
+            self.win.panes[k] = pane;
         }
-        crate::filebrowser::show(&self.files_model, views);
-        if self.pane_model.row_count() != rows.len() {
-            self.pane_model.set_vec(rows);
+        crate::filebrowser::show(&self.win.files_model, views);
+        if self.win.pane_model.row_count() != rows.len() {
+            self.win.pane_model.set_vec(rows);
         } else {
             for (k, row) in rows.into_iter().enumerate() {
-                if self.pane_model.row_data(k).as_ref() != Some(&row) {
-                    self.pane_model.set_row_data(k, row);
+                if self.win.pane_model.row_data(k).as_ref() != Some(&row) {
+                    self.win.pane_model.set_row_data(k, row);
                 }
             }
         }
         self.show_tab_preview(ui, now);
         let mut bell = false;
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.win.tabs.get(self.win.active) {
             bell = tab.bell_until.is_some_and(|until| now < until);
             update_status(ui, tab);
-        } else if resized || !self.shown_tabs.is_empty() {
+        } else if resized || !self.win.shown_tabs.is_empty() {
             update_status_empty(ui);
         }
-        match &self.notice {
+        match &self.win.notice {
             Some((text, until)) if now < *until => ui.set_status_text(text.into()),
             Some(_) => {
-                self.notice = None;
-                if self.tabs.is_empty() {
+                self.win.notice = None;
+                if self.win.tabs.is_empty() {
                     ui.set_status_text(tr!("Ready").into());
                 }
             }
@@ -4165,49 +4391,49 @@ impl App {
         }
 
         // Session Manager rows.
-        if self.rows_dirty {
-            self.rows_dirty = false;
-            self.rows = sessions::rows(&self.store, &self.expanded, &self.filter);
-            let rows: Vec<SessionRow> = self
+        if self.win.rows_dirty {
+            self.win.rows_dirty = false;
+            self.win.rows = sessions::rows(&self.shared.store, &self.win.expanded, &self.win.filter);
+            let rows: Vec<SessionRow> = self.win
                 .rows
                 .iter()
                 .map(|r| SessionRow {
                     label: r.label.clone().into(),
                     note: match r.node {
-                        Node::Session(i) => self.store.sessions[i].notes.lines().next().unwrap_or_default().trim().into(),
+                        Node::Session(i) => self.shared.store.sessions[i].notes.lines().next().unwrap_or_default().trim().into(),
                         Node::Folder(_) => Default::default(),
                     },
                     depth: r.depth as i32,
                     folder: matches!(r.node, Node::Folder(_)),
                     expanded: r.expanded,
-                    ssh: matches!(r.node, Node::Session(i) if self.store.sessions[i].protocol == Protocol::Ssh2),
+                    ssh: matches!(r.node, Node::Session(i) if self.shared.store.sessions[i].protocol == Protocol::Ssh2),
                     protocol: match r.node {
-                        Node::Session(i) => self.store.sessions[i].protocol.index() as i32,
+                        Node::Session(i) => self.shared.store.sessions[i].protocol.index() as i32,
                         Node::Folder(_) => 0,
                     },
-                    picked: matches!(r.node, Node::Session(i) if self.picked_sessions.contains(&self.store.sessions[i].path())),
+                    picked: matches!(r.node, Node::Session(i) if self.win.picked_sessions.contains(&self.shared.store.sessions[i].path())),
                 })
                 .collect();
             ui.set_session_rows(ModelRc::new(VecModel::from(rows)));
-            ui.set_session_can_paste(self.session_clip.is_some());
-            if ui.get_session_selected() >= self.rows.len() as i32 {
+            ui.set_session_can_paste(self.shared.session_clip.is_some());
+            if ui.get_session_selected() >= self.win.rows.len() as i32 {
                 ui.set_session_selected(-1);
             }
         }
 
         // Recent sessions in the File menu.
-        let recent = &self.options.recent_sessions[..self.options.recent_sessions.len().min(self.options.recent_count)];
-        if self.shown_recent.as_deref() != Some(recent) {
+        let recent = &self.shared.options.recent_sessions[..self.shared.options.recent_sessions.len().min(self.shared.options.recent_count)];
+        if self.win.shown_recent.as_deref() != Some(recent) {
             let titles: Vec<SharedString> = recent.iter().map(SharedString::from).collect();
             ui.set_recent_sessions(ModelRc::new(VecModel::from(titles)));
             crate::jumplist::update(recent, config::dir_from_args());
-            self.shown_recent = Some(recent.to_vec());
+            self.win.shown_recent = Some(recent.to_vec());
         }
 
         // File > Trace Options: remembered, and used by SSH connections from now on.
-        if ui.get_trace() != self.options.trace {
-            self.options.trace = ui.get_trace();
-            ssh::TRACE.store(self.options.trace, std::sync::atomic::Ordering::Relaxed);
+        if ui.get_trace() != self.shared.options.trace {
+            self.shared.options.trace = ui.get_trace();
+            ssh::TRACE.store(self.shared.options.trace, std::sync::atomic::Ordering::Relaxed);
             self.save_options();
         }
 
@@ -4220,7 +4446,7 @@ impl App {
             ui.get_commands_open(),
             ui.get_command_window(),
         );
-        let o = &self.options;
+        let o = &self.shared.options;
         let saved = (
             o.show_toolbar,
             o.show_statusbar,
@@ -4230,7 +4456,7 @@ impl App {
             o.show_command_window,
         );
         if view != saved {
-            let o = &mut self.options;
+            let o = &mut self.shared.options;
             (
                 o.show_toolbar,
                 o.show_statusbar,
@@ -4243,23 +4469,23 @@ impl App {
         }
 
         // Tab strip (one per tab group) and window title.
-        let groups = if self.layout == Layout::Tabs { group_count(&self.tabs) } else { 1 };
+        let groups = if self.win.layout == Layout::Tabs { group_count(&self.win.tabs) } else { 1 };
         let grouped = groups > 1;
-        let shown: Vec<usize> = (0..groups).filter_map(|g| shown_in(&self.tabs, g)).collect();
+        let shown: Vec<usize> = (0..groups).filter_map(|g| shown_in(&self.win.tabs, g)).collect();
         ui.set_group_count(groups as i32);
-        let tabs: Vec<TabData> = self
+        let tabs: Vec<TabData> = self.win
             .tabs
             .iter()
             .enumerate()
             .map(|(i, t)| TabData {
                 group: if grouped { t.group as i32 } else { 0 },
                 activity: t.unseen,
-                picked: self.picked_tabs.contains(&t.id),
+                picked: self.win.picked_tabs.contains(&t.id),
                 index: i as i32,
-                hidden: !self.tab_filter.is_empty() && !t.title().to_lowercase().contains(&self.tab_filter),
+                hidden: !self.win.tab_filter.is_empty() && !t.title().to_lowercase().contains(&self.win.tab_filter),
                 scripting: t.rhai.is_some() || t.script.is_some(),
                 locked: t.lock.is_some(),
-                shown: if grouped { shown.contains(&i) } else { i == self.active },
+                shown: if grouped { shown.contains(&i) } else { i == self.win.active },
                 title: t.title().into(),
                 protocol: t.target.protocol.index() as i32,
                 state: match t.state {
@@ -4271,20 +4497,20 @@ impl App {
                 tunnels: t.target.tunnels,
             })
             .collect();
-        if tabs != self.shown_tabs {
+        if tabs != self.win.shown_tabs {
             ui.set_tabs(ModelRc::new(VecModel::from(tabs.clone())));
             let listed: Vec<TabData> = tabs.iter().filter(|t| !t.hidden).cloned().collect();
             ui.set_active_tabs(ModelRc::new(VecModel::from(listed)));
-            self.shown_tabs = tabs;
+            self.win.shown_tabs = tabs;
         }
-        ui.set_active_tab(self.active as i32);
-        let title = match self.tabs.get(self.active) {
+        ui.set_active_tab(self.win.active as i32);
+        let title = match self.win.tabs.get(self.win.active) {
             Some(tab) => format!("{} - OpenCRT", tab.window_title()),
             None => "OpenCRT".to_string(),
         };
-        if title != self.window_title {
+        if title != self.win.window_title {
             ui.set_window_title(title.clone().into());
-            self.window_title = title;
+            self.win.window_title = title;
         }
     }
 
@@ -4294,18 +4520,18 @@ impl App {
             return;
         }
         // A connection needs the master password first.
-        if self.tabs.iter().any(|t| !t.unlock.is_empty()) {
+        if self.win.tabs.iter().any(|t| !t.unlock.is_empty()) {
             if config::secrets_locked() {
                 return self.show_master_password(ui, 0);
             }
             return self.answer_unlock(true);
         }
-        let Some(index) = self.tabs.iter().position(|t| t.host_key.is_some() || t.auth.is_some()) else {
+        let Some(index) = self.win.tabs.iter().position(|t| t.host_key.is_some() || t.auth.is_some()) else {
             return;
         };
         self.select(index);
-        self.dialog_tab = Some(index);
-        let tab = &self.tabs[index];
+        self.win.dialog_tab = Some(index);
+        let tab = &self.win.tabs[index];
         if let Some(prompt) = &tab.host_key {
             ui.set_hostkey_host(format!("{}:{}", prompt.host, prompt.port).into());
             ui.set_hostkey_type(prompt.algorithm.clone().into());
@@ -4327,7 +4553,7 @@ impl App {
             ui.set_auth_passphrase(passphrase);
             ui.set_auth_save(false);
             let choices: Vec<SharedString> = if prompt.kind == ssh::PromptKind::Password {
-                std::iter::once(tr!("Type the password").into()).chain(self.options.credentials.iter().map(|c| c.name.clone().into())).collect()
+                std::iter::once(tr!("Type the password").into()).chain(self.shared.options.credentials.iter().map(|c| c.name.clone().into())).collect()
             } else {
                 Vec::new()
             };
@@ -4344,7 +4570,7 @@ impl App {
             1 => HostKeyDecision::AcceptOnce,
             _ => HostKeyDecision::Reject,
         };
-        if let Some(prompt) = self.dialog_tab.take().and_then(|i| self.tabs.get_mut(i)).and_then(|t| t.host_key.take()) {
+        if let Some(prompt) = self.win.dialog_tab.take().and_then(|i| self.win.tabs.get_mut(i)).and_then(|t| t.host_key.take()) {
             let _ = prompt.reply.send(decision);
         }
         ui.set_dialog(DIALOG_NONE);
@@ -4354,8 +4580,8 @@ impl App {
     /// Every saved secret OpenCRT may hold: credentials, firewalls and the
     /// sessions' key files.
     fn secret_accounts(&self) -> Vec<String> {
-        let keys: Vec<String> = self.store.sessions.iter().chain([&self.store.default_session]).map(|s| config::expand_env(&s.key_path)).collect();
-        config::secret_accounts(&self.options, &keys)
+        let keys: Vec<String> = self.shared.store.sessions.iter().chain([&self.shared.store.default_session]).map(|s| config::expand_env(&s.key_path)).collect();
+        config::secret_accounts(&self.shared.options, &keys)
     }
 
     /// A dialog that edits saved secrets: with the master password not yet
@@ -4364,7 +4590,7 @@ impl App {
         if !config::secrets_locked() {
             return false;
         }
-        self.after_unlock = Some(then);
+        self.win.after_unlock = Some(then);
         self.show_master_password(ui, 0);
         true
     }
@@ -4372,7 +4598,7 @@ impl App {
     /// Save the waiting passwords and passphrases, first asking for the master
     /// password (or, in the portable version without one, to set one).
     fn save_waiting_secrets(&mut self, ui: &MainWindow) {
-        if self.secrets_waiting.is_empty() {
+        if self.win.secrets_waiting.is_empty() {
             return;
         }
         let ask = if config::secrets_locked() {
@@ -4386,9 +4612,9 @@ impl App {
             }
             return;
         }
-        for waiting in std::mem::take(&mut self.secrets_waiting) {
+        for waiting in std::mem::take(&mut self.win.secrets_waiting) {
             let (tab, error) = match waiting {
-                WaitingSecret::Session { tab, password } => match self.tabs.iter().position(|t| t.id == tab) {
+                WaitingSecret::Session { tab, password } => match self.win.tabs.iter().position(|t| t.id == tab) {
                     Some(i) => (tab, self.save_session_password(i, password).err()),
                     None => continue,
                 },
@@ -4404,7 +4630,7 @@ impl App {
 
     /// A note in a tab's terminal (and the status bar), for what must not go unseen.
     fn tab_note(&mut self, tab: u64, text: &str) {
-        if let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
+        if let Some(t) = self.win.tabs.iter_mut().find(|t| t.id == tab) {
             t.terminal.feed(format!("\r\n\x1b[33m{text}\x1b[0m\r\n").as_bytes());
             t.dirty = true;
         }
@@ -4414,7 +4640,7 @@ impl App {
     /// Tools > Master Password (mode 1 set, 2 change or remove), or 0 to
     /// enter it when a saved secret is needed.
     fn show_master_password(&mut self, ui: &MainWindow, mode: i32) {
-        self.remove_warned = false;
+        self.win.remove_warned = false;
         ui.set_mp_mode(mode);
         ui.set_mp_error(SharedString::new());
         for clear in [MainWindow::set_mp_current, MainWindow::set_mp_new, MainWindow::set_mp_confirm] {
@@ -4425,7 +4651,7 @@ impl App {
 
     /// Tell the connections waiting for the master password whether they can go on.
     fn answer_unlock(&mut self, unlocked: bool) {
-        for tab in &mut self.tabs {
+        for tab in &mut self.win.tabs {
             for reply in tab.unlock.drain(..) {
                 let _ = reply.send(unlocked);
             }
@@ -4438,12 +4664,12 @@ impl App {
         let (new, confirm) = (ui.get_mp_new().to_string(), ui.get_mp_confirm().to_string());
         let result = match (choice, mode) {
             (0, 3) => {
-                self.securecrt_passwords.clear();
+                self.win.securecrt_passwords.clear();
                 Ok(Some(tr!("The SecureCRT sessions were imported without their passwords.")))
             }
             (_, 3) => self.import_securecrt_passwords(&current).map(Some),
-            (0, _) if !self.secrets_waiting.is_empty() => {
-                let tabs: Vec<u64> = std::mem::take(&mut self.secrets_waiting).into_iter().map(|w| w.tab()).collect();
+            (0, _) if !self.win.secrets_waiting.is_empty() => {
+                let tabs: Vec<u64> = std::mem::take(&mut self.win.secrets_waiting).into_iter().map(|w| w.tab()).collect();
                 for tab in tabs {
                     self.tab_note(tab, &tr!("The password was not saved."));
                 }
@@ -4458,7 +4684,7 @@ impl App {
                     .map(|()| Some(tr!("Saved passwords and key passphrases are now kept under the master password.")))
             }
             // Removing deletes the synced file, so other computers lose these passwords: say so first.
-            (2, _) if !std::mem::replace(&mut self.remove_warned, true) && crate::gitsync::local_copy().is_some_and(|d| Some(d) == config::dir()) => Err(
+            (2, _) if !std::mem::replace(&mut self.win.remove_warned, true) && crate::gitsync::local_copy().is_some_and(|d| Some(d) == config::dir()) => Err(
                 tr!("Settings Sync shares these passwords: removing the master password moves them into this computer's keychain only, and the other computers that sync these settings will need their saved passwords entered again. Click Remove again to go ahead.")
                     .to_string(),
             ),
@@ -4476,14 +4702,14 @@ impl App {
                     clear(ui, SharedString::new());
                 }
                 self.answer_unlock(!config::secrets_locked());
-                let then = self.after_unlock.take().filter(|_| choice == 1 && mode == 0);
+                let then = self.win.after_unlock.take().filter(|_| choice == 1 && mode == 0);
                 if let Some(note) = note {
                     self.notify(note);
                 }
                 ui.set_dialog(DIALOG_NONE);
                 ui.invoke_focus_terminal();
                 if let Some(then) = then {
-                    self.pending_menus.push(then.to_string());
+                    self.win.pending_menus.push(then.to_string());
                 }
             }
         }
@@ -4495,7 +4721,7 @@ impl App {
         if passphrase.is_empty() {
             return Err(tr!("Type SecureCRT's Config Passphrase."));
         }
-        let opened: Vec<(String, String)> = self
+        let opened: Vec<(String, String)> = self.win
             .securecrt_passwords
             .iter()
             .filter_map(|(path, saved)| Some((path.clone(), sessions::securecrt_password(saved, passphrase)?)))
@@ -4503,20 +4729,20 @@ impl App {
         if opened.is_empty() {
             return Err(tr!("That passphrase opens none of the saved passwords. Check it in SecureCRT (it asks for it when it starts)."));
         }
-        let unread = self.securecrt_passwords.len() - opened.len();
+        let unread = self.win.securecrt_passwords.len() - opened.len();
         let mut saved = 0;
         for (path, password) in opened {
-            let name = unused_credential_name(&self.options.credentials, &path);
+            let name = unused_credential_name(&self.shared.options.credentials, &path);
             if let Err(e) = config::set_credential_password(&name, &password) {
                 return Err(tr!("Cannot save the password of {}: {}", path, e));
             }
-            self.options.credentials.push(Credential { name: name.clone(), user: String::new() });
-            if let Some(session) = self.store.sessions.iter_mut().find(|s| s.path() == path) {
+            self.shared.options.credentials.push(Credential { name: name.clone(), user: String::new() });
+            if let Some(session) = self.shared.store.sessions.iter_mut().find(|s| s.path() == path) {
                 session.credential = name;
             }
             saved += 1;
         }
-        self.securecrt_passwords.clear();
+        self.win.securecrt_passwords.clear();
         self.save_options();
         self.save_store();
         let unread = if unread > 0 { tr!(" Not read: {} (saved before the passphrase was set, or in an older form).", unread) } else { String::new() };
@@ -4526,10 +4752,10 @@ impl App {
     fn answer_auth(&mut self, ok: bool, ui: &MainWindow) {
         let mut answers: Vec<String> = ui.get_auth_answers().iter().map(|s| s.to_string()).collect();
         // A saved credential picked instead of typing: its password from the keychain.
-        let chosen = usize::try_from(ui.get_auth_credential() - 1).ok().and_then(|i| self.options.credentials.get(i)).map(|c| c.name.clone());
+        let chosen = usize::try_from(ui.get_auth_credential() - 1).ok().and_then(|i| self.shared.options.credentials.get(i)).map(|c| c.name.clone());
         if ok && chosen.is_some() && config::secrets_locked() {
             // The login prompt stays pending and comes back once unlocked.
-            self.dialog_tab = None;
+            self.win.dialog_tab = None;
             return self.show_master_password(ui, 0);
         }
         if ok && let Some(name) = &chosen {
@@ -4542,11 +4768,11 @@ impl App {
         // Don't leave typed secrets in the UI model.
         ui.set_auth_answers(ModelRc::default());
         let save = ui.get_auth_save();
-        if let Some(tab) = self.dialog_tab.take().and_then(|i| self.tabs.get_mut(i))
+        if let Some(tab) = self.win.dialog_tab.take().and_then(|i| self.win.tabs.get_mut(i))
             && let Some(prompt) = tab.auth.take()
         {
             let keepable = matches!(prompt.kind, ssh::PromptKind::Password | ssh::PromptKind::Passphrase);
-            if ok && self.options.remember_secrets && keepable && chosen.is_none() {
+            if ok && self.shared.options.remember_secrets && keepable && chosen.is_none() {
                 tab.pending_secrets.extend(answers.first().map(|a| (prompt.kind, a.clone())));
             }
             if ok && save && prompt.kind == ssh::PromptKind::Passphrase {
@@ -4584,22 +4810,37 @@ impl App {
             sftp: false,
             forwards: Vec::new(),
             // Settings the dialog does not show come from the default session.
-            ..Target::from_session(&self.store.default_session, &self.options.credentials)
+            ..Target::from_session(&self.shared.store.default_session, &self.shared.options.credentials)
         };
         if let Some(problem) = target.problem() {
             ui.set_qc_error(problem.into());
             return;
         }
-        if ui.get_qc_save() {
-            let name = sessions::unique_name(&self.store, "", &target.name_base());
-            let session = session_from_target(&target, name, &self.store.default_session);
-            self.store.sessions.push(session.clone());
-            self.save_store();
-            self.open_tab(target, Some(&session));
-        } else {
-            self.open_tab(target, None);
+        let open_in_tab = ui.get_qc_open_in_tab();
+        if self.shared.options.quick_connect_in_tab != open_in_tab {
+            self.shared.options.quick_connect_in_tab = open_in_tab;
+            self.save_options();
         }
-        if let Some(typed) = self.connect_bar_typed.take() {
+        let session = if ui.get_qc_save() {
+            let name = sessions::unique_name(&self.shared.store, "", &target.name_base());
+            let session = session_from_target(&target, name, &self.shared.store.default_session);
+            self.shared.store.sessions.push(session.clone());
+            self.save_store();
+            Some(session)
+        } else {
+            None
+        };
+        if open_in_tab {
+            self.open_tab(target, session.as_ref());
+        } else {
+            self.shared.pending_windows.push(NewWindow::Connect {
+                target: Box::new(target),
+                session: session.map(Box::new),
+                via: None,
+                cipher: None,
+            });
+        }
+        if let Some(typed) = self.win.connect_bar_typed.take() {
             self.remember_typed(&typed, ui);
         }
         ui.set_dialog(DIALOG_NONE);
@@ -4610,7 +4851,7 @@ impl App {
     /// settings (its user too, when none was typed).
     fn typed_target(&self, text: &str) -> Option<Target> {
         let (user, host, port) = parse_target(text)?;
-        let defaults = Target::from_session(&self.store.default_session, &self.options.credentials);
+        let defaults = Target::from_session(&self.shared.store.default_session, &self.shared.options.credentials);
         Some(Target { protocol: Protocol::Ssh2, user: user.unwrap_or(defaults.user.clone()), host, port: port.unwrap_or(22), forwards: Vec::new(), ..defaults })
     }
 
@@ -4619,8 +4860,8 @@ impl App {
             return;
         };
         if target.user.is_empty() {
-            self.connect_bar_typed = Some(text.to_string());
-            show_quick_connect(ui, &target);
+            self.win.connect_bar_typed = Some(text.to_string());
+            show_quick_connect(ui, &target, true);
         } else {
             self.open_tab(target, None);
             self.remember_typed(text, ui);
@@ -4630,13 +4871,13 @@ impl App {
 
     /// A target typed into the connect bar started a connection: it leads the bar's history.
     fn remember_typed(&mut self, typed: &str, ui: &MainWindow) {
-        push_history(&mut self.options.connect_history, typed);
+        push_history(&mut self.shared.options.connect_history, typed);
         self.save_options();
         self.show_connect_history(ui);
     }
 
     fn show_connect_history(&self, ui: &MainWindow) {
-        ui.set_connect_history(ModelRc::new(VecModel::from(self.options.connect_history.iter().map(SharedString::from).collect::<Vec<_>>())));
+        ui.set_connect_history(ModelRc::new(VecModel::from(self.shared.options.connect_history.iter().map(SharedString::from).collect::<Vec<_>>())));
     }
 
     // --- Quick Open ---
@@ -4650,7 +4891,7 @@ impl App {
     /// The saved sessions matching `query`, then the typed address (first when
     /// nothing matches).
     fn quick_search(&mut self, query: &str, ui: &MainWindow) {
-        let mut rows: Vec<Option<usize>> = sessions::quick_matches(&self.store, &self.options.recent_sessions, query).into_iter().map(Some).collect();
+        let mut rows: Vec<Option<usize>> = sessions::quick_matches(&self.shared.store, &self.shared.options.recent_sessions, query).into_iter().map(Some).collect();
         rows.truncate(50);
         if !query.trim().is_empty() && self.typed_target(query.trim()).is_some() {
             rows.push(None);
@@ -4659,7 +4900,7 @@ impl App {
             .iter()
             .map(|row| match row {
                 Some(i) => {
-                    let s = &self.store.sessions[*i];
+                    let s = &self.shared.store.sessions[*i];
                     let at = if s.user.is_empty() { s.host.clone() } else { format!("{}@{}", s.user, s.host) };
                     let detail = [s.folder.as_str(), at.as_str()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("  ·  ");
                     crate::QuickRow { label: s.name.clone().into(), detail: detail.into(), protocol: s.protocol.index() as i32, typed: false }
@@ -4672,29 +4913,29 @@ impl App {
                 },
             })
             .collect();
-        self.quick = rows;
+        self.win.quick = rows;
         ui.set_quick_rows(ModelRc::new(VecModel::from(shown)));
         ui.set_quick_selected(0);
     }
 
     /// Open the picked row (`files`: as an SFTP GUI tab); a negative row closes Quick Open.
     fn quick_answer(&mut self, row: i32, files: bool, ui: &MainWindow) {
-        let picked = usize::try_from(row).ok().and_then(|r| self.quick.get(r).copied());
+        let picked = usize::try_from(row).ok().and_then(|r| self.win.quick.get(r).copied());
         ui.set_dialog(DIALOG_NONE);
         ui.invoke_focus_terminal();
         let Some(picked) = picked else { return };
         match picked {
             Some(i) if files => {
-                let session = self.store.sessions[i].clone();
+                let session = self.shared.store.sessions[i].clone();
                 if session.protocol != Protocol::Ssh2 {
                     return self.notify("SFTP needs an SSH2 session.");
                 }
-                let target = Target { sftp: true, files: true, ..Target::from_session(&session, &self.options.credentials) };
+                let target = Target { sftp: true, files: true, ..Target::from_session(&session, &self.shared.options.credentials) };
                 self.open_tab(target, None);
-                if let Some(tab) = self.tabs.last_mut() {
+                if let Some(tab) = self.win.tabs.last_mut() {
                     tab.color = session.tab_color.clone();
                 }
-                push_recent(&mut self.options.recent_sessions, session.path());
+                push_recent(&mut self.shared.options.recent_sessions, session.path());
                 self.save_options();
             }
             Some(i) => self.open_session(i),
@@ -4702,7 +4943,7 @@ impl App {
                 let Some(target) = self.typed_target(ui.get_quick_query().trim()) else { return };
                 let target = Target { sftp: files, files, ..target };
                 if target.user.is_empty() {
-                    show_quick_connect(ui, &target);
+                    show_quick_connect(ui, &target, true);
                 } else {
                     self.open_tab(target, None);
                 }
@@ -4713,14 +4954,14 @@ impl App {
     // --- Session Manager ---
 
     fn selected_row(&self, ui: &MainWindow) -> Option<sessions::Row> {
-        usize::try_from(ui.get_session_selected()).ok().and_then(|i| self.rows.get(i)).cloned()
+        usize::try_from(ui.get_session_selected()).ok().and_then(|i| self.win.rows.get(i)).cloned()
     }
 
     /// Folder that new items go into: the selected folder, or the selected session's.
     fn selected_folder(&self, ui: &MainWindow) -> String {
         match self.selected_row(ui).map(|r| r.node) {
             Some(Node::Folder(path)) => path,
-            Some(Node::Session(i)) => self.store.sessions[i].folder.clone(),
+            Some(Node::Session(i)) => self.shared.store.sessions[i].folder.clone(),
             None => String::new(),
         }
     }
@@ -4729,41 +4970,41 @@ impl App {
     /// picked sessions, starting from the selected one; a plain click clears them.
     fn session_pick(&mut self, index: usize, add: bool, ui: &MainWindow) {
         let path_of = |app: &Self, row: Option<&sessions::Row>| match row.map(|r| &r.node) {
-            Some(Node::Session(i)) => Some(app.store.sessions[*i].path()),
+            Some(Node::Session(i)) => Some(app.shared.store.sessions[*i].path()),
             _ => None,
         };
         if add {
-            if self.picked_sessions.is_empty()
+            if self.win.picked_sessions.is_empty()
                 && let Some(path) = path_of(self, self.selected_row(ui).as_ref())
             {
-                self.picked_sessions.insert(path);
+                self.win.picked_sessions.insert(path);
             }
-            if let Some(path) = path_of(self, self.rows.get(index))
-                && !self.picked_sessions.remove(&path)
+            if let Some(path) = path_of(self, self.win.rows.get(index))
+                && !self.win.picked_sessions.remove(&path)
             {
-                self.picked_sessions.insert(path);
+                self.win.picked_sessions.insert(path);
             }
-        } else if self.picked_sessions.is_empty() {
+        } else if self.win.picked_sessions.is_empty() {
             return;
         } else {
-            self.picked_sessions.clear();
+            self.win.picked_sessions.clear();
         }
-        self.rows_dirty = true;
+        self.win.rows_dirty = true;
     }
 
     /// The picked sessions, else the selected one.
     fn chosen_sessions(&self, ui: &MainWindow) -> Vec<usize> {
-        if self.picked_sessions.is_empty() {
+        if self.win.picked_sessions.is_empty() {
             return match self.selected_row(ui).map(|r| r.node) {
                 Some(Node::Session(i)) => vec![i],
                 _ => Vec::new(),
             };
         }
-        (0..self.store.sessions.len()).filter(|&i| self.picked_sessions.contains(&self.store.sessions[i].path())).collect()
+        (0..self.shared.store.sessions.len()).filter(|&i| self.win.picked_sessions.contains(&self.shared.store.sessions[i].path())).collect()
     }
 
     fn session_activate(&mut self, index: usize, ui: &MainWindow) {
-        match self.rows.get(index).map(|r| r.node.clone()) {
+        match self.win.rows.get(index).map(|r| r.node.clone()) {
             Some(Node::Folder(_)) => self.session_toggle(index),
             Some(Node::Session(i)) => {
                 self.open_session(i);
@@ -4774,32 +5015,32 @@ impl App {
     }
 
     fn session_toggle(&mut self, index: usize) {
-        if let Some(Node::Folder(path)) = self.rows.get(index).map(|r| r.node.clone()) {
-            if !self.expanded.remove(&path) {
-                self.expanded.insert(path);
+        if let Some(Node::Folder(path)) = self.win.rows.get(index).map(|r| r.node.clone()) {
+            if !self.win.expanded.remove(&path) {
+                self.win.expanded.insert(path);
             }
-            self.rows_dirty = true;
-            self.options.collapsed_folders =
-                sessions::all_folders(&self.store).into_iter().filter(|f| !self.expanded.contains(f)).collect();
+            self.win.rows_dirty = true;
+            self.shared.options.collapsed_folders =
+                sessions::all_folders(&self.shared.store).into_iter().filter(|f| !self.win.expanded.contains(f)).collect();
             self.save_options();
         }
     }
 
     /// Copy or move the sessions at `paths` into `folder`.
     fn paste_sessions(&mut self, paths: &[String], folder: String, cut: bool, ui: &MainWindow) {
-        let moved = sessions::paste(&mut self.store, paths, &folder, cut);
+        let moved = sessions::paste(&mut self.shared.store, paths, &folder, cut);
         // Open tabs follow their moved sessions.
         for (old, new) in &moved {
-            for tab in self.tabs.iter_mut().filter(|t| t.session.as_deref() == Some(old.as_str())) {
+            for tab in self.win.tabs.iter_mut().filter(|t| t.session.as_deref() == Some(old.as_str())) {
                 tab.session = Some(new.clone());
             }
-            self.options.recent_sessions.iter_mut().filter(|r| *r == old).for_each(|r| *r = new.clone());
+            self.shared.options.recent_sessions.iter_mut().filter(|r| *r == old).for_each(|r| *r = new.clone());
         }
-        if !folder.is_empty() && self.expanded.insert(folder) {
-            self.options.collapsed_folders.retain(|f| !self.expanded.contains(f));
+        if !folder.is_empty() && self.win.expanded.insert(folder) {
+            self.shared.options.collapsed_folders.retain(|f| !self.win.expanded.contains(f));
         }
-        self.picked_sessions.clear();
-        self.rows_dirty = true;
+        self.win.picked_sessions.clear();
+        self.win.rows_dirty = true;
         ui.set_session_selected(-1);
         self.save_store();
         self.save_options();
@@ -4812,13 +5053,13 @@ impl App {
             Some(rest) => Some(format!("{new}/{rest}")),
             None => (path == old).then(|| new.to_string()),
         };
-        for tab in &mut self.tabs {
+        for tab in &mut self.win.tabs {
             if let Some(path) = tab.session.as_deref().and_then(moved) {
                 tab.session = Some(path);
             }
         }
-        self.expanded = self.expanded.iter().map(|f| moved(f).unwrap_or_else(|| f.clone())).collect();
-        self.rows_dirty = true;
+        self.win.expanded = self.win.expanded.iter().map(|f| moved(f).unwrap_or_else(|| f.clone())).collect();
+        self.win.rows_dirty = true;
         ui.set_session_selected(-1);
         self.save_store();
     }
@@ -4826,21 +5067,21 @@ impl App {
     /// Row `from` dragged onto row `to` (-1: below the rows): into that folder,
     /// the folder of that session, or the top level. Picked sessions move together.
     fn session_drop(&mut self, from: usize, to: i32, ui: &MainWindow) {
-        let folder = match usize::try_from(to).ok().and_then(|t| self.rows.get(t)).map(|r| &r.node) {
+        let folder = match usize::try_from(to).ok().and_then(|t| self.win.rows.get(t)).map(|r| &r.node) {
             Some(Node::Folder(path)) => path.clone(),
-            Some(Node::Session(i)) => self.store.sessions[*i].folder.clone(),
+            Some(Node::Session(i)) => self.shared.store.sessions[*i].folder.clone(),
             None => String::new(),
         };
-        match self.rows.get(from).map(|r| r.node.clone()) {
+        match self.win.rows.get(from).map(|r| r.node.clone()) {
             Some(Node::Session(i)) => {
-                let path = self.store.sessions[i].path();
-                let paths = if self.picked_sessions.contains(&path) { self.picked_sessions.iter().cloned().collect() } else { vec![path] };
+                let path = self.shared.store.sessions[i].path();
+                let paths = if self.win.picked_sessions.contains(&path) { self.win.picked_sessions.iter().cloned().collect() } else { vec![path] };
                 self.paste_sessions(&paths, folder, true, ui);
             }
             Some(Node::Folder(old)) => {
                 let leaf = old.rsplit('/').next().unwrap_or(&old);
                 let new = if folder.is_empty() { leaf.to_string() } else { format!("{folder}/{leaf}") };
-                match sessions::move_folder(&mut self.store, &old, &new) {
+                match sessions::move_folder(&mut self.shared.store, &old, &new) {
                     Ok(()) if new != old => self.folder_moved(&old, &new, ui),
                     Ok(()) => {}
                     Err(e) => self.notify(e),
@@ -4859,31 +5100,46 @@ impl App {
                 }
                 ui.invoke_focus_terminal();
             }
+            ("connect-new-window", Some(Node::Session(_))) => {
+                for i in self.chosen_sessions(ui) {
+                    if let Some(s) = self.shared.store.sessions.get(i).cloned() {
+                        let target = Target::from_session(&s, &self.shared.options.credentials);
+                        push_recent(&mut self.shared.options.recent_sessions, s.path());
+                        self.save_options();
+                        self.shared.pending_windows.push(NewWindow::Connect {
+                            target: Box::new(target),
+                            session: Some(Box::new(s)),
+                            via: None,
+                            cipher: None,
+                        });
+                    }
+                }
+            }
             ("cut" | "copy", _) => {
-                let paths: Vec<String> = self.chosen_sessions(ui).into_iter().map(|i| self.store.sessions[i].path()).collect();
+                let paths: Vec<String> = self.chosen_sessions(ui).into_iter().map(|i| self.shared.store.sessions[i].path()).collect();
                 if !paths.is_empty() {
-                    self.session_clip = Some((paths, name == "cut"));
-                    self.rows_dirty = true;
+                    self.shared.session_clip = Some((paths, name == "cut"));
+                    self.win.rows_dirty = true;
                 }
             }
             ("paste", _) => {
-                let Some((paths, cut)) = self.session_clip.take() else { return };
+                let Some((paths, cut)) = self.shared.session_clip.take() else { return };
                 self.paste_sessions(&paths, self.selected_folder(ui), cut, ui);
                 // A copy can be pasted again.
                 if !cut {
-                    self.session_clip = Some((paths, false));
+                    self.shared.session_clip = Some((paths, false));
                 }
             }
             // Every session in the folder and its subfolders, each in a tab.
             ("connect-all", Some(Node::Folder(path))) => {
                 let prefix = format!("{path}/");
-                let inside: Vec<usize> = (0..self.store.sessions.len())
+                let inside: Vec<usize> = (0..self.shared.store.sessions.len())
                     .filter(|&i| {
-                        let folder = &self.store.sessions[i].folder;
+                        let folder = &self.shared.store.sessions[i].folder;
                         *folder == path || folder.starts_with(&prefix)
                     })
                     .collect();
-                let warn = self.options.warn_connect_count;
+                let warn = self.shared.options.warn_connect_count;
                 if warn > 0 && inside.len() > warn {
                     let message = tr!("Connect {} sessions in \"{}\"?", inside.len(), path);
                     return self.ask_confirm(ui, &message, Deletion::Connect(inside));
@@ -4896,26 +5152,26 @@ impl App {
             ("edit", Some(Node::Session(i))) => {
                 let chosen = self.chosen_sessions(ui);
                 let first = if chosen.len() > 1 { chosen[0] } else { i };
-                let session = self.store.sessions[first].clone();
+                let session = self.shared.store.sessions[first].clone();
                 self.show_session_options(ui, &session, Some(first), None);
                 if chosen.len() > 1 {
                     // Compare against the dialog's own reading so untouched options never apply.
                     let before = self.session_from_ui(ui);
-                    let paths = chosen.iter().map(|&i| self.store.sessions[i].path()).collect();
-                    self.editing_many = Some((before, paths));
+                    let paths = chosen.iter().map(|&i| self.shared.store.sessions[i].path()).collect();
+                    self.win.editing_many = Some((before, paths));
                     ui.set_so_many(chosen.len() as i32);
                 }
             }
             ("rename-folder", Some(Node::Folder(path))) => {
                 let leaf = path.rsplit('/').next().unwrap_or(&path).to_string();
-                self.renaming_folder = Some(path);
+                self.win.renaming_folder = Some(path);
                 ui.set_name_title("Rename Folder".into());
                 ui.set_name_label(tr!("Folder name:").into());
                 ui.set_name_value(leaf.into());
                 ui.set_dialog(DIALOG_NAME);
             }
             ("connect-filtered", node) => {
-                let first = self.rows.iter().find_map(|r| match r.node {
+                let first = self.win.rows.iter().find_map(|r| match r.node {
                     Node::Session(i) => Some(i),
                     Node::Folder(_) => None,
                 });
@@ -4929,19 +5185,19 @@ impl App {
                 }
             }
             ("start-tunnels", Some(Node::Session(i))) => {
-                let session = &self.store.sessions[i];
-                let target = Target { tunnels: true, ..Target::from_session(session, &self.options.credentials) };
+                let session = &self.shared.store.sessions[i];
+                let target = Target { tunnels: true, ..Target::from_session(session, &self.shared.options.credentials) };
                 let color = session.tab_color.clone();
                 self.start_tunnels(target, color);
             }
             ("connect-sftp" | "connect-sftp-gui", Some(Node::Session(i))) => {
-                let session = &self.store.sessions[i];
+                let session = &self.shared.store.sessions[i];
                 if session.protocol == Protocol::Ssh2 {
                     let files = name == "connect-sftp-gui";
-                    let target = Target { sftp: true, files, ..Target::from_session(session, &self.options.credentials) };
+                    let target = Target { sftp: true, files, ..Target::from_session(session, &self.shared.options.credentials) };
                     let color = session.tab_color.clone();
                     self.open_tab(target, None);
-                    if let Some(tab) = self.tabs.last_mut() {
+                    if let Some(tab) = self.win.tabs.last_mut() {
                         tab.color = color;
                     }
                     ui.invoke_focus_terminal();
@@ -4951,23 +5207,23 @@ impl App {
             }
             // A copy under a free name, saved only when the dialog is confirmed.
             ("duplicate", Some(Node::Session(i))) => {
-                let mut session = self.store.sessions[i].clone();
-                session.name = sessions::unique_name(&self.store, &session.folder, &session.name);
+                let mut session = self.shared.store.sessions[i].clone();
+                session.name = sessions::unique_name(&self.shared.store, &session.folder, &session.name);
                 self.show_session_options(ui, &session, None, None);
             }
             ("new-session", _) => {
-                let session = Session { name: String::new(), folder: self.selected_folder(ui), ..self.store.default_session.clone() };
+                let session = Session { name: String::new(), folder: self.selected_folder(ui), ..self.shared.store.default_session.clone() };
                 self.show_session_options(ui, &session, None, None);
             }
             ("new-folder", _) => {
-                self.new_folder_parent = Some(self.selected_folder(ui));
+                self.win.new_folder_parent = Some(self.selected_folder(ui));
                 ui.set_name_title("New Folder".into());
                 ui.set_name_label(tr!("Folder name:").into());
                 ui.set_name_value(SharedString::new());
                 ui.set_dialog(DIALOG_NAME);
             }
             ("delete", Some(Node::Session(_))) => {
-                let paths: Vec<String> = self.chosen_sessions(ui).into_iter().map(|i| self.store.sessions[i].path()).collect();
+                let paths: Vec<String> = self.chosen_sessions(ui).into_iter().map(|i| self.shared.store.sessions[i].path()).collect();
                 let message = match paths.as_slice() {
                     [one] => tr!("Delete the session \"{}\"?", one),
                     many => tr!("Delete {} sessions?", many.len()),
@@ -4975,7 +5231,7 @@ impl App {
                 self.ask_confirm(ui, &message, Deletion::Sessions(paths));
             }
             ("delete", Some(Node::Folder(path))) => {
-                let message = match self.store.sessions.iter().filter(|s| sessions::in_folder(s, &path)).count() {
+                let message = match self.shared.store.sessions.iter().filter(|s| sessions::in_folder(s, &path)).count() {
                     0 => tr!("Delete the folder \"{}\"?", path),
                     1 => tr!("Delete the folder \"{}\" and the session in it?", path),
                     n => tr!("Delete the folder \"{}\" and the {} sessions in it?", path, n),
@@ -4986,44 +5242,65 @@ impl App {
         }
     }
 
-    /// True when the app may close now; with sessions still connected it asks
-    /// first, and quits on Yes.
+    /// True when the whole application may exit now; with sessions still
+    /// connected in any window it asks first, and quits on Yes.
     fn may_exit(&mut self, ui: &MainWindow) -> bool {
-        let live = self.tabs.iter().filter(|t| t.state != State::Closed).count();
-        if live == 0 || !self.options.confirm_disconnect {
+        let live = self.win.tabs.iter().filter(|t| t.state != State::Closed).count() + self.shared.other_live_tabs;
+        if live == 0 || !self.shared.options.confirm_disconnect {
             return true;
         }
         if ui.get_dialog() == DIALOG_CONFIRM {
             return false;
         }
         let message = match live {
-            1 => "A session is still connected. Disconnect it and exit?".to_string(),
-            n => format!("{n} sessions are still connected. Disconnect them and exit?"),
+            1 => tr!("A session is still connected. Disconnect it and exit?"),
+            n => tr!("{} sessions are still connected. Disconnect them and exit?", n),
         };
         self.ask_confirm(ui, &message, Deletion::Exit);
         false
     }
 
+    /// True when this window may close now; with sessions still connected here
+    /// it asks first, and closes this window on Yes.
+    fn may_close_window(&mut self, ui: &MainWindow) -> bool {
+        let live = self.win.tabs.iter().filter(|t| t.state != State::Closed).count();
+        if live == 0 || !self.shared.options.confirm_disconnect {
+            return true;
+        }
+        if ui.get_dialog() == DIALOG_CONFIRM {
+            return false;
+        }
+        let last = self.shared.window_count <= 1;
+        let message = match (live, last) {
+            (1, true) => tr!("A session is still connected. Disconnect it and exit?"),
+            (n, true) => tr!("{} sessions are still connected. Disconnect them and exit?", n),
+            (1, false) => tr!("A session is still connected. Disconnect it and close this window?"),
+            (n, false) => tr!("{} sessions are still connected. Disconnect them and close this window?", n),
+        };
+        self.ask_confirm(ui, &message, Deletion::CloseWindow);
+        false
+    }
+
     fn ask_confirm(&mut self, ui: &MainWindow, message: &str, action: Deletion) {
-        self.confirm = Some(action);
+        self.win.confirm = Some(action);
         ui.set_confirm_message(message.into());
         ui.set_confirm_option(SharedString::new());
         ui.set_dialog(DIALOG_CONFIRM);
     }
 
     fn confirm_answer(&mut self, yes: bool, ui: &MainWindow) {
-        match self.confirm.take() {
+        match self.win.confirm.take() {
             Some(deletion @ (Deletion::Sessions(_) | Deletion::Folder(_))) if yes => {
                 let gone = match &deletion {
-                    Deletion::Sessions(paths) => sessions::delete(&mut self.store, paths, None),
-                    Deletion::Folder(path) => sessions::delete(&mut self.store, &[], Some(path)),
+                    Deletion::Sessions(paths) => sessions::delete(&mut self.shared.store, paths, None),
+                    Deletion::Folder(path) => sessions::delete(&mut self.shared.store, &[], Some(path)),
                     _ => Vec::new(),
                 };
                 // Open tabs keep running but no longer belong to a saved session.
-                for tab in self.tabs.iter_mut().filter(|t| t.session.as_ref().is_some_and(|p| gone.contains(p))) {
+                for tab in self.win.tabs.iter_mut().filter(|t| t.session.as_ref().is_some_and(|p| gone.contains(p))) {
                     tab.session = None;
                 }
-                self.picked_sessions.clear();
+                self.win.picked_sessions.clear();
                 ui.set_session_selected(-1);
                 self.save_store();
             }
@@ -5038,7 +5315,10 @@ impl App {
                 self.notify(tr!("Deleted the button bar \"{}\".", bar));
             }
             Some(Deletion::Exit) if yes => {
-                let _ = slint::quit_event_loop();
+                self.shared.pending_exit = true;
+            }
+            Some(Deletion::CloseWindow) if yes => {
+                self.win.close_requested = true;
             }
             Some(Deletion::Tab(i)) if yes => self.remove_tab(i, ui),
             Some(Deletion::Tabs(ids)) if yes => self.remove_tabs(&ids, ui),
@@ -5051,12 +5331,12 @@ impl App {
             Some(Deletion::Restart) if yes => self.restart(),
             Some(Deletion::Restart) => self.notify(tr!("The new configuration folder is used from the next start.")),
             Some(Deletion::Overwrite(id, job)) => {
-                if let Some(files) = self.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.files.as_mut()) {
+                if let Some(files) = self.win.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.files.as_mut()) {
                     files.answer(job, yes, ui.get_confirm_checked());
                 }
             }
             Some(Deletion::Files(id, side, names)) if yes => {
-                if let Some(files) = self.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.files.as_mut()) {
+                if let Some(files) = self.win.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.files.as_mut()) {
                     files.delete(side, &names);
                 }
             }
@@ -5068,7 +5348,7 @@ impl App {
 
     /// A file browser tab's menu, button or header action; `side` 0 local, 1 remote, 2 the queue.
     fn files_action(&mut self, index: usize, side: i32, name: &str, ui: &MainWindow) {
-        let Some(tab) = self.tabs.get_mut(index) else { return };
+        let Some(tab) = self.win.tabs.get_mut(index) else { return };
         let id = tab.id;
         let Some(files) = tab.files.as_mut() else { return };
         let which = if side == 0 { sftp::Side::Local } else { sftp::Side::Remote };
@@ -5088,7 +5368,7 @@ impl App {
             (_, "follow-on" | "follow-off") => files.set_follow(name == "follow-on"),
             (_, "copy-path") => {
                 let paths = files.paths(which);
-                match self.clipboard.as_mut() {
+                match self.win.clipboard.as_mut() {
                     _ if paths.is_empty() => problem = Some(tr!("Pick the files or folders whose paths to copy.")),
                     Some(clipboard) => {
                         let _ = clipboard.set_text(paths.join("\n"));
@@ -5103,7 +5383,7 @@ impl App {
                 ui.set_name_title(if old.is_some() { tr!("Rename") } else { tr!("New Folder") }.into());
                 ui.set_name_label(if old.is_some() { tr!("New name:") } else { tr!("Folder name:") }.into());
                 ui.set_name_value(old.clone().unwrap_or_default().into());
-                self.files_naming = Some((id, which, old));
+                self.win.files_naming = Some((id, which, old));
                 ui.set_dialog(DIALOG_NAME);
             }
             (_, "delete") => {
@@ -5129,8 +5409,8 @@ impl App {
     }
 
     fn rename_tab(&mut self, index: usize, ui: &MainWindow) {
-        if let Some(tab) = self.tabs.get(index) {
-            self.renaming_tab = Some(index);
+        if let Some(tab) = self.win.tabs.get(index) {
+            self.win.renaming_tab = Some(index);
             ui.set_name_title("Rename Tab".into());
             ui.set_name_label(tr!("Tab name:").into());
             ui.set_name_value(tab.title().into());
@@ -5139,16 +5419,16 @@ impl App {
     }
 
     fn name_answer(&mut self, ok: bool, ui: &MainWindow) {
-        if let Some((id, side, old)) = self.files_naming.take() {
+        if let Some((id, side, old)) = self.win.files_naming.take() {
             let name = ui.get_name_value().trim().to_string();
             if ok && !name.is_empty() {
                 if !sftp::plain_name(&name) {
                     // Keep the dialog open to correct the name.
-                    self.files_naming = Some((id, side, old));
+                    self.win.files_naming = Some((id, side, old));
                     ui.set_name_title("A name, not a path".into());
                     return;
                 }
-                if let Some(files) = self.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.files.as_mut()) {
+                if let Some(files) = self.win.tabs.iter_mut().find(|t| t.id == id).and_then(|t| t.files.as_mut()) {
                     match old {
                         Some(old) => files.rename(side, &old, &name),
                         None => files.make_dir(side, &name),
@@ -5158,14 +5438,14 @@ impl App {
             ui.set_dialog(DIALOG_NONE);
             return;
         }
-        if let Some(old) = self.renaming_folder.take() {
+        if let Some(old) = self.win.renaming_folder.take() {
             if ok {
-                match sessions::rename_folder(&mut self.store, &old, &ui.get_name_value()) {
+                match sessions::rename_folder(&mut self.shared.store, &old, &ui.get_name_value()) {
                     Ok(new) if new != old => self.folder_moved(&old, &new, ui),
                     Ok(_) => {}
                     Err(e) => {
                         // Keep the dialog open to correct the name.
-                        self.renaming_folder = Some(old);
+                        self.win.renaming_folder = Some(old);
                         ui.set_name_title(e.into());
                         return;
                     }
@@ -5175,14 +5455,14 @@ impl App {
             ui.invoke_focus_terminal();
             return;
         }
-        if let Some(old) = self.renaming_bar.take() {
+        if let Some(old) = self.win.renaming_bar.take() {
             let name = ui.get_name_value().trim().to_string();
             if ok && !name.is_empty() && name != old {
                 let taken = name.eq_ignore_ascii_case("default")
                     || self.bar_names().iter().any(|b| b.eq_ignore_ascii_case(&name) && !b.eq_ignore_ascii_case(&old));
                 if taken {
                     // Keep the dialog open to choose another name.
-                    self.renaming_bar = Some(old);
+                    self.win.renaming_bar = Some(old);
                     ui.set_name_title(format!("\"{name}\" is already a bar").into());
                     return;
                 }
@@ -5192,7 +5472,7 @@ impl App {
             ui.invoke_focus_terminal();
             return;
         }
-        if std::mem::take(&mut self.naming_bar) {
+        if std::mem::take(&mut self.win.naming_bar) {
             let name = ui.get_name_value().trim().to_string();
             if ok && !name.is_empty() {
                 // "Default" is the unnamed bar; an existing name just switches to it.
@@ -5201,7 +5481,7 @@ impl App {
                     _ if name.eq_ignore_ascii_case("default") => String::new(),
                     Some(existing) => existing,
                     None => {
-                        self.options.button_bars.push(name.clone());
+                        self.shared.options.button_bars.push(name.clone());
                         self.save_options();
                         name
                     }
@@ -5212,7 +5492,7 @@ impl App {
             ui.invoke_focus_terminal();
             return;
         }
-        if std::mem::take(&mut self.naming_snapshot) {
+        if std::mem::take(&mut self.win.naming_snapshot) {
             let name = ui.get_name_value().trim().to_string();
             if ok && !name.is_empty() {
                 self.save_snapshot(&name);
@@ -5222,7 +5502,7 @@ impl App {
             ui.invoke_focus_terminal();
             return;
         }
-        if std::mem::take(&mut self.naming_scp) {
+        if std::mem::take(&mut self.win.naming_scp) {
             let remote = ui.get_name_value().trim().to_string();
             ui.set_dialog(DIALOG_NONE);
             ui.invoke_focus_terminal();
@@ -5231,8 +5511,8 @@ impl App {
             }
             return;
         }
-        if let Some(index) = self.renaming_tab.take() {
-            if ok && let Some(tab) = self.tabs.get_mut(index) {
+        if let Some(index) = self.win.renaming_tab.take() {
+            if ok && let Some(tab) = self.win.tabs.get_mut(index) {
                 // An empty name goes back to the automatic title.
                 let name = ui.get_name_value().trim().to_string();
                 tab.custom_title = (!name.is_empty()).then_some(name);
@@ -5241,15 +5521,15 @@ impl App {
             ui.invoke_focus_terminal();
             return;
         }
-        let parent = self.new_folder_parent.take().unwrap_or_default();
+        let parent = self.win.new_folder_parent.take().unwrap_or_default();
         let name = sessions::normalize_folder(&ui.get_name_value());
         if ok && !name.is_empty() {
             let path = if parent.is_empty() { name } else { format!("{parent}/{name}") };
-            if !self.store.folders.contains(&path) {
-                self.store.folders.push(path);
+            if !self.shared.store.folders.contains(&path) {
+                self.shared.store.folders.push(path);
             }
             if !parent.is_empty() {
-                self.expanded.insert(parent);
+                self.win.expanded.insert(parent);
             }
             self.save_store();
         }
@@ -5262,11 +5542,11 @@ impl App {
     /// Open Session Options for `session`. `index` is the stored session being
     /// edited (None for a new one); `tab` is linked to the result when saved.
     fn show_session_options(&mut self, ui: &MainWindow, session: &Session, index: Option<usize>, tab: Option<usize>) {
-        self.editing = Some(index);
-        self.editing_tab = tab;
+        self.win.editing = Some(index);
+        self.win.editing_tab = tab;
         // Cancel closes the dialog without telling us, so never carry this over.
-        self.editing_default = false;
-        self.editing_many = None;
+        self.win.editing_default = false;
+        self.win.editing_many = None;
         ui.set_so_many(0);
         ui.set_so_template(false);
         ui.set_so_category(0);
@@ -5342,17 +5622,17 @@ impl App {
         ui.set_so_anti_idle_protocol(session.anti_idle_protocol);
         ui.set_so_anti_idle_secs(if session.anti_idle_secs == 0 { SharedString::new() } else { session.anti_idle_secs.to_string().into() });
         let choices: Vec<SharedString> =
-            std::iter::once(tr!("None").into()).chain(self.options.credentials.iter().map(|c| c.name.clone().into())).collect();
+            std::iter::once(tr!("None").into()).chain(self.shared.options.credentials.iter().map(|c| c.name.clone().into())).collect();
         ui.set_credential_choices(ModelRc::new(VecModel::from(choices)));
-        let chosen = self.options.credentials.iter().position(|c| !session.credential.is_empty() && c.name == session.credential);
+        let chosen = self.shared.options.credentials.iter().position(|c| !session.credential.is_empty() && c.name == session.credential);
         ui.set_so_credential(chosen.map_or(0, |i| i as i32 + 1));
-        self.so_forwards = session.forwards.clone();
+        self.win.so_forwards = session.forwards.clone();
         self.show_forwards(ui);
         ui.set_so_forward_selected(-1);
         ui.set_fwd_editing(false);
         let scheme = schemes().iter().position(|s| s.name == session.scheme).map_or(0, |i| i as i32 + 1);
         ui.set_so_scheme(scheme);
-        let sets = render::keyword_set_names(&self.options.keywords);
+        let sets = render::keyword_set_names(&self.shared.options.keywords);
         ui.set_so_keyword_set(sets.iter().position(|n| *n == session.keyword_set).map_or(0, |i| i as i32 + 1));
         let choices: Vec<SharedString> = std::iter::once("Default".to_string()).chain(sets).map(SharedString::from).collect();
         ui.set_so_keyword_set_choices(ModelRc::new(VecModel::from(choices)));
@@ -5387,10 +5667,10 @@ impl App {
                 .and_then(|i| schemes().get(i).copied())
                 .map_or(String::new(), |s| s.name.to_string()),
             log_file: ui.get_so_log().trim().to_string(),
-            forwards: self.so_forwards.clone(),
+            forwards: self.win.so_forwards.clone(),
             credential: usize::try_from(ui.get_so_credential() - 1)
                 .ok()
-                .and_then(|i| self.options.credentials.get(i))
+                .and_then(|i| self.shared.options.credentials.get(i))
                 .map_or(String::new(), |c| c.name.clone()),
             logon_script: ui.get_so_script().trim().to_string(),
             logon_actions: ui.get_so_logon_text().trim().to_string(),
@@ -5413,7 +5693,7 @@ impl App {
                 .map_or(String::new(), |b| b.to_string()),
             keyword_set: usize::try_from(ui.get_so_keyword_set() - 1)
                 .ok()
-                .and_then(|i| render::keyword_set_names(&self.options.keywords).into_iter().nth(i))
+                .and_then(|i| render::keyword_set_names(&self.shared.options.keywords).into_iter().nth(i))
                 .unwrap_or_default(),
             columns: ui.get_so_columns().trim().parse::<u16>().unwrap_or(0).min(1000),
             rows: ui.get_so_rows().trim().parse::<u16>().unwrap_or(0).min(500),
@@ -5448,7 +5728,7 @@ impl App {
     }
 
     fn session_options_ok(&mut self, ui: &MainWindow) {
-        let Some(index) = self.editing else {
+        let Some(index) = self.win.editing else {
             return;
         };
         let anti_idle_secs = match ui.get_so_anti_idle_secs().trim() {
@@ -5470,47 +5750,48 @@ impl App {
             .or_else(|| {
                 (!session.proxy.is_empty()).then(|| crate::proxy::check(&session.proxy).err()).flatten().map(|e| format!("Proxy: {e}"))
             });
-        if let Some((before, paths)) = self.editing_many.take() {
+        if let Some((before, paths)) = self.win.editing_many.take() {
             if let Some(e) = invalid {
-                self.editing_many = Some((before, paths));
+                self.win.editing_many = Some((before, paths));
                 return ui.set_so_error(e.into());
             }
             for path in &paths {
-                let Some(i) = self.store.sessions.iter().position(|s| s.path() == *path) else { continue };
-                if let Err(e) = sessions::apply_changes(&before, &session, &mut self.store.sessions[i]) {
+                let Some(i) = self.shared.store.sessions.iter().position(|s| s.path() == *path) else { continue };
+                if let Err(e) = sessions::apply_changes(&before, &session, &mut self.shared.store.sessions[i]) {
                     self.notify(tr!("Cannot change \"{}\": {}", path, e));
                     continue;
                 }
-                let updated = self.store.sessions[i].clone();
+                let updated = self.shared.store.sessions[i].clone();
                 let scheme = self.scheme_for(Some(&updated));
-                for tab in self.tabs.iter_mut().filter(|t| t.session.as_deref() == Some(path.as_str())) {
+                for tab in self.win.tabs.iter_mut().filter(|t| t.session.as_deref() == Some(path.as_str())) {
                     tab.terminal.scheme = scheme;
                     tab.apply_session(&updated);
                     tab.dirty = true;
                 }
             }
-            self.editing = None;
-            self.editing_tab = None;
+            self.win.editing = None;
+            self.win.editing_tab = None;
             self.save_store();
             ui.set_dialog(DIALOG_NONE);
             ui.invoke_focus_terminal();
             return;
         }
         // The default session is a template: no name or host needed.
-        if std::mem::take(&mut self.editing_default) {
+        if std::mem::take(&mut self.win.editing_default) {
             if let Some(e) = invalid {
-                self.editing_default = true;
+                self.win.editing_default = true;
                 return ui.set_so_error(e.into());
             }
-            let platform = self.store.default_session.platform.clone();
-            self.store.default_session = Session { name: String::new(), folder: String::new(), platform, ..session };
-            self.editing = None;
+            let platform = self.shared.store.default_session.platform.clone();
+            self.shared.store.default_session = Session { name: String::new(), folder: String::new(), platform, ..session };
+            self.win.editing = None;
             self.save_store();
             ui.set_dialog(DIALOG_NONE);
             ui.invoke_focus_terminal();
             return;
         }
         let clash = self
+            .shared
             .store
             .sessions
             .iter()
@@ -5518,7 +5799,7 @@ impl App {
             .any(|(i, s)| Some(i) != index && s.path() == session.path());
         let error = if session.name.is_empty() || session.name.contains('/') {
             tr!("Enter a session name (without \"/\").")
-        } else if let Some(problem) = Target::from_session(&session, &self.options.credentials).problem() {
+        } else if let Some(problem) = Target::from_session(&session, &self.shared.options.credentials).problem() {
             problem
         } else if clash {
             tr!("A session with that name already exists in this folder.")
@@ -5530,22 +5811,22 @@ impl App {
             return;
         }
 
-        let old_path = index.map(|i| self.store.sessions[i].path());
+        let old_path = index.map(|i| self.shared.store.sessions[i].path());
         match index {
             Some(i) => {
                 // The other platforms' values are not in the dialog.
-                session.platform = self.store.sessions[i].platform.clone();
-                self.store.sessions[i] = session.clone();
+                session.platform = self.shared.store.sessions[i].platform.clone();
+                self.shared.store.sessions[i] = session.clone();
             }
-            None => self.store.sessions.push(session.clone()),
+            None => self.shared.store.sessions.push(session.clone()),
         }
         if !session.folder.is_empty() {
-            self.expanded.insert(session.folder.clone());
+            self.win.expanded.insert(session.folder.clone());
         }
         // Tabs of this session follow the rename and pick up the new scheme.
         let scheme = self.scheme_for(Some(&session));
-        let linked = self.editing_tab.take();
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
+        let linked = self.win.editing_tab.take();
+        for (i, tab) in self.win.tabs.iter_mut().enumerate() {
             if Some(i) == linked || (old_path.is_some() && tab.session == old_path) {
                 tab.session = Some(session.path());
                 tab.terminal.scheme = scheme;
@@ -5554,7 +5835,7 @@ impl App {
                 tab.dirty = true;
             }
         }
-        self.editing = None;
+        self.win.editing = None;
         self.save_store();
         ui.set_dialog(DIALOG_NONE);
         ui.invoke_focus_terminal();
@@ -5565,13 +5846,13 @@ impl App {
         // A script sending in a tight loop must not stall the window.
         const PER_TICK: usize = 500;
         let (mut i, mut served) = (0, 0);
-        while i < self.tabs.len() {
+        while i < self.win.tabs.len() {
             if served == PER_TICK {
                 (i, served) = (i + 1, 0);
                 continue;
             }
             served += 1;
-            let tab = &mut self.tabs[i];
+            let tab = &mut self.win.tabs[i];
             let request = match tab.held.take() {
                 Some(request) => Some(request),
                 None => tab.rhai.as_ref().and_then(|s| s.requests.try_recv().ok()),
@@ -5594,10 +5875,10 @@ impl App {
     fn serve_script(&mut self, i: usize, (target, request): (rhaiscript::TabKey, rhaiscript::Request), ui: &MainWindow) -> bool {
         use rhaiscript::{Request, ScreenInfo, Tabs};
         // A tab that has closed answers nothing: the script hears it closed.
-        let Some(j) = target.map_or(Some(i), |id| self.tabs.iter().position(|t| t.id == id)) else {
+        let Some(j) = target.map_or(Some(i), |id| self.win.tabs.iter().position(|t| t.id == id)) else {
             return true;
         };
-        let tab = &mut self.tabs[j];
+        let tab = &mut self.win.tabs[j];
         match request {
             Request::Send(bytes) => {
                 tab.send(match tab.codec.as_ref() {
@@ -5628,21 +5909,21 @@ impl App {
                 _ => tab.transfer_waiter = Some(reply),
             },
             Request::Clipboard(reply) => {
-                let _ = reply.send(self.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default());
+                let _ = reply.send(self.win.clipboard.as_mut().and_then(|c| c.get_text().ok()).unwrap_or_default());
             }
             Request::SetClipboard(text) => {
-                if let Some(clipboard) = self.clipboard.as_mut() {
+                if let Some(clipboard) = self.win.clipboard.as_mut() {
                     let _ = clipboard.set_text(text);
                 }
             }
             Request::Tabs(reply) => {
-                let tabs = self.tabs.iter().map(|t| (t.id, t.title(), t.state == State::Connected)).collect();
-                let _ = reply.send(Tabs { tabs, active: self.active, script: i });
+                let tabs = self.win.tabs.iter().map(|t| (t.id, t.title(), t.state == State::Connected)).collect();
+                let _ = reply.send(Tabs { tabs, active: self.win.active, script: i });
             }
             Request::Activate => self.select(j),
             Request::Watch => {
-                if let Some(watcher) = self.tabs[i].rhai.as_ref().map(|s| s.watcher()) {
-                    self.tabs[j].watchers.push(watcher);
+                if let Some(watcher) = self.win.tabs[i].rhai.as_ref().map(|s| s.watcher()) {
+                    self.win.tabs[j].watchers.push(watcher);
                 }
             }
             Request::OpenFile { title, file, filters, save, reply } => {
@@ -5679,14 +5960,14 @@ impl App {
                 }
                 "MENU_COPY" => {
                     if let Some(text) = tab.terminal.selection_text()
-                        && let Some(cb) = self.clipboard.as_mut()
+                        && let Some(cb) = self.win.clipboard.as_mut()
                     {
                         let _ = cb.set_text(text);
                     }
                 }
                 "MENU_PASTE" => {
-                    if let Some(text) = self.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
-                        self.tabs[j].send(text.into_bytes());
+                    if let Some(text) = self.win.clipboard.as_mut().and_then(|c| c.get_text().ok()) {
+                        self.win.tabs[j].send(text.into_bytes());
                     }
                 }
                 "MENU_LOG_SESSION" => {
@@ -5704,13 +5985,13 @@ impl App {
                 return j != i;
             }
             Request::CloneTab(reply) => {
-                let target = self.tabs[j].target.clone();
-                let session = self.tabs[j].session.as_ref().and_then(|p| self.store.sessions.iter().find(|s| s.path() == *p)).cloned();
-                let via = self.tabs[j].link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
-                let cipher = via.as_ref().map(|_| self.tabs[j].cipher.clone());
+                let target = self.win.tabs[j].target.clone();
+                let session = self.win.tabs[j].session.as_ref().and_then(|p| self.shared.store.sessions.iter().find(|s| s.path() == *p)).cloned();
+                let via = self.win.tabs[j].link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
+                let cipher = via.as_ref().map(|_| self.win.tabs[j].cipher.clone());
                 let target = if via.is_some() { Target { forwards: Vec::new(), ..target } } else { target };
                 self.open_tab_via(target, session.as_ref(), via);
-                let id = self.tabs.last_mut().map(|new| {
+                let id = self.win.tabs.last_mut().map(|new| {
                     if let Some(cipher) = cipher {
                         new.cipher = cipher;
                     }
@@ -5719,15 +6000,15 @@ impl App {
                 let _ = reply.send(id);
             }
             Request::ConnectSftp(reply) => {
-                if self.tabs[j].target.protocol != Protocol::Ssh2 {
+                if self.win.tabs[j].target.protocol != Protocol::Ssh2 {
                     let _ = reply.send(None);
                 } else {
-                    let target = Target { sftp: true, files: false, ..self.tabs[j].target.clone() };
-                    let via = self.tabs[j].link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
-                    let color = self.tabs[j].color.clone();
-                    let cipher = via.as_ref().map(|_| self.tabs[j].cipher.clone());
+                    let target = Target { sftp: true, files: false, ..self.win.tabs[j].target.clone() };
+                    let via = self.win.tabs[j].link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
+                    let color = self.win.tabs[j].color.clone();
+                    let cipher = via.as_ref().map(|_| self.win.tabs[j].cipher.clone());
                     self.open_tab_via(target, None, via);
-                    let id = self.tabs.last_mut().map(|new| {
+                    let id = self.win.tabs.last_mut().map(|new| {
                         new.color = color;
                         new.cipher = cipher.unwrap_or_default();
                         new.id
@@ -5795,8 +6076,8 @@ impl App {
             }
             Request::SessionConfig { path, reply } => {
                 let found = match path.as_deref().or(tab.session.as_deref()) {
-                    Some(p) if p.eq_ignore_ascii_case("Default") => Some(self.store.default_session.clone()),
-                    Some(p) => self.store.sessions.iter().find(|s| s.path() == p).cloned(),
+                    Some(p) if p.eq_ignore_ascii_case("Default") => Some(self.shared.store.default_session.clone()),
+                    Some(p) => self.shared.store.sessions.iter().find(|s| s.path() == p).cloned(),
                     None => None,
                 };
                 let _ = reply.send(found.map(Box::new));
@@ -5805,17 +6086,17 @@ impl App {
                 let _ = reply.send(self.save_script_session(&path, *session));
             }
             Request::GlobalConfig(reply) => {
-                let _ = reply.send(Box::new(self.options.clone()));
+                let _ = reply.send(Box::new(self.shared.options.clone()));
             }
             Request::SaveGlobalConfig { options, reply } => {
-                self.options = *options;
-                ui.set_show_toolbar(self.options.show_toolbar);
-                ui.set_show_statusbar(self.options.show_statusbar);
-                ui.set_show_button_bar(self.options.show_button_bar);
-                ui.set_command_window(self.options.show_command_window);
-                ui.set_sessions_open(self.options.session_manager_open);
-                ui.set_commands_open(self.options.command_manager_open && !self.options.session_manager_open);
-                ui.set_paste_on_right(self.options.paste_on_right_click);
+                self.shared.options = *options;
+                ui.set_show_toolbar(self.shared.options.show_toolbar);
+                ui.set_show_statusbar(self.shared.options.show_statusbar);
+                ui.set_show_button_bar(self.shared.options.show_button_bar);
+                ui.set_command_window(self.shared.options.show_command_window);
+                ui.set_sessions_open(self.shared.options.session_manager_open);
+                ui.set_commands_open(self.shared.options.command_manager_open && !self.shared.options.session_manager_open);
+                ui.set_paste_on_right(self.shared.options.paste_on_right_click);
                 self.save_options();
                 let _ = reply.send(Ok(()));
             }
@@ -5867,20 +6148,20 @@ impl App {
             }
             Request::Quit => {
                 if self.may_exit(ui) {
-                    let _ = slint::quit_event_loop();
+                    self.shared.pending_exit = true;
                 }
             }
             request @ (Request::Message { .. } | Request::Prompt { .. }) if ui.get_dialog() != DIALOG_NONE => {
-                self.tabs[i].held = Some((target, request));
+                self.win.tabs[i].held = Some((target, request));
                 return false;
             }
             Request::Message { title, text, buttons, reply } => {
-                self.script_dialog = Some(ScriptAnswer::Message(reply));
+                self.win.script_dialog = Some(ScriptAnswer::Message(reply));
                 show_script_dialog(ui, &title, &text, None, false);
                 ui.set_script_buttons(ModelRc::new(VecModel::from(buttons.into_iter().map(SharedString::from).collect::<Vec<_>>())));
             }
             Request::Prompt { title, text, default, secret, reply } => {
-                self.script_dialog = Some(ScriptAnswer::Prompt(reply));
+                self.win.script_dialog = Some(ScriptAnswer::Prompt(reply));
                 show_script_dialog(ui, &title, &text, Some(&default), secret);
             }
             Request::Connect { spec, follow, reply } => {
@@ -5888,11 +6169,11 @@ impl App {
                     let _ = reply.send(None);
                     return true;
                 };
-                let script = if follow { self.tabs[i].rhai.take() } else { None };
+                let script = if follow { self.win.tabs[i].rhai.take() } else { None };
                 // A tab opened for the script sends it output from the start.
-                let watcher = self.tabs[i].rhai.as_ref().map(|s| s.watcher());
+                let watcher = self.win.tabs[i].rhai.as_ref().map(|s| s.watcher());
                 self.open_tab(target, session.as_ref());
-                if let Some(new) = self.tabs.last_mut() {
+                if let Some(new) = self.win.tabs.last_mut() {
                     new.connect_reply = Some(reply);
                     new.watchers.extend(watcher);
                     if script.is_some() {
@@ -5903,7 +6184,7 @@ impl App {
                 return !follow;
             }
             Request::Done(result) => {
-                let tab = &mut self.tabs[i];
+                let tab = &mut self.win.tabs[i];
                 let name = tab.rhai.take().map(|s| s.name.clone()).unwrap_or_default();
                 tab.status = match result {
                     Ok(()) => tr!("Script {} finished.", name),
@@ -5923,16 +6204,16 @@ impl App {
     /// saved session it replaces, or a new one.
     fn save_script_session(&mut self, path: &str, session: Session) -> Result<(), String> {
         if path.eq_ignore_ascii_case("Default") {
-            self.store.default_session = Session { name: String::new(), folder: String::new(), ..session };
+            self.shared.store.default_session = Session { name: String::new(), folder: String::new(), ..session };
         } else {
             let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
             if name.trim().is_empty() {
                 return Err("the session needs a name".into());
             }
             let session = Session { name: name.to_string(), folder: folder.to_string(), ..session };
-            match self.store.sessions.iter_mut().find(|s| s.path() == path) {
+            match self.shared.store.sessions.iter_mut().find(|s| s.path() == path) {
                 Some(old) => *old = session,
-                None => self.store.sessions.push(session),
+                None => self.shared.store.sessions.push(session),
             }
         }
         self.save_store();
@@ -5943,14 +6224,14 @@ impl App {
     /// or a command line (`/S session`, `/SSH2 /L user host`...).
     fn script_target(&self, spec: &str) -> Option<(Target, Option<Session>)> {
         let args = crate::forward::split_args(spec);
-        let session = match session_arg(&args, &self.store) {
+        let session = match session_arg(&args, &self.shared.store) {
             Some(found) => found.ok(),
             None if spec.trim_start().starts_with('/') || spec.contains("://") => {
                 return parse_args(&args).filter(|t| t.problem().is_none()).map(|t| (t, None));
             }
-            None => self.store.sessions.iter().find(|s| s.path() == spec || s.name == spec),
+            None => self.shared.store.sessions.iter().find(|s| s.path() == spec || s.name == spec),
         };
-        session.map(|s| (Target::from_session(s, &self.options.credentials), Some(s.clone())))
+        session.map(|s| (Target::from_session(s, &self.shared.options.credentials), Some(s.clone())))
     }
 
     /// The script dialog closed with button `choice` (0 is OK).
@@ -5958,7 +6239,7 @@ impl App {
         let ok = choice == 0;
         let value = ui.get_script_value().to_string();
         ui.set_script_value(SharedString::new());
-        match self.script_dialog.take() {
+        match self.win.script_dialog.take() {
             Some(ScriptAnswer::Lock(ids, step)) => {
                 ui.set_dialog(DIALOG_NONE);
                 ui.invoke_focus_terminal();
@@ -5998,7 +6279,7 @@ impl App {
                     self.agent_load(&path, Some(&value));
                 }
                 // Back to Agent Keys, or on to the next key to unlock.
-                ui.set_dialog(if self.agent_queue.is_empty() && self.agent_keys_open { DIALOG_AGENT } else { DIALOG_NONE });
+                ui.set_dialog(if self.win.agent_queue.is_empty() && self.win.agent_keys_open { DIALOG_AGENT } else { DIALOG_NONE });
                 self.show_agent_keys(ui);
                 return self.agent_next(ui);
             }
@@ -6017,14 +6298,14 @@ impl App {
     /// A credential picked at a login prompt with "use from now on", once the
     /// login worked: the session uses it from now on.
     fn link_credential(&mut self, tab: usize, name: &str) {
-        let Some(path) = self.tabs.get(tab).and_then(|t| t.session.clone()) else {
+        let Some(path) = self.win.tabs.get(tab).and_then(|t| t.session.clone()) else {
             return;
         };
-        if let Some(session) = self.store.sessions.iter_mut().find(|s| s.path() == path) {
+        if let Some(session) = self.shared.store.sessions.iter_mut().find(|s| s.path() == path) {
             session.credential = name.to_string();
             self.save_store();
         }
-        for t in self.tabs.iter_mut().filter(|t| t.session.as_deref() == Some(path.as_str())) {
+        for t in self.win.tabs.iter_mut().filter(|t| t.session.as_deref() == Some(path.as_str())) {
             t.target.credential = Some(name.to_string());
         }
         self.notify(format!("{path} now logs in with the credential \"{name}\"."));
@@ -6033,7 +6314,7 @@ impl App {
     /// Tools > Public Key Assistant: add a public key to the active SSH2
     /// session's account, over its connection.
     fn upload_public_key(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else {
+        let Some(tab) = self.win.tabs.get(self.win.active) else {
             return self.notify(tr!("Public Key Assistant: open an SSH2 session first."));
         };
         let shared = tab.link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
@@ -6053,13 +6334,14 @@ impl App {
         if ssh::authorize_command(&line).is_none() {
             return self.notify(format!("{} is not an OpenSSH public key.", path.display()));
         }
-        self.uploads.push((host.clone(), ssh::upload_public_key(shared, line)));
+        self.win.uploads.push((host.clone(), ssh::upload_public_key(shared, line)));
         self.notify(tr!("Adding the public key on {}...", host));
     }
 
     /// The Agent Keys list.
     fn show_agent_keys(&self, ui: &MainWindow) {
         let rows: Vec<SharedString> = self
+            .shared
             .agent_keys
             .iter()
             .map(|(path, key)| format!("{}    {}    {}", key.algorithm(), key.fingerprint(russh::keys::HashAlg::Sha256), path).into())
@@ -6070,14 +6352,14 @@ impl App {
     /// Load the next queued key into the agent, asking for its passphrase if
     /// it is encrypted (one prompt at a time).
     fn agent_next(&mut self, ui: &MainWindow) {
-        while let Some(path) = self.agent_queue.pop_front() {
+        while let Some(path) = self.win.agent_queue.pop_front() {
             match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| {
                 russh::keys::decode_secret_key(&text, None).map_err(|e| e.to_string())
             }) {
                 Ok(key) => self.agent_add_key(&path, key),
                 Err(e) if e.to_lowercase().contains("encrypted") => {
-                    self.agent_keys_open = ui.get_dialog() == DIALOG_AGENT;
-                    self.script_dialog = Some(ScriptAnswer::AgentPassphrase(path.clone()));
+                    self.win.agent_keys_open = ui.get_dialog() == DIALOG_AGENT;
+                    self.win.script_dialog = Some(ScriptAnswer::AgentPassphrase(path.clone()));
                     show_script_dialog(ui, &tr!("Add Key to Agent"), &tr!("Passphrase for {}:", path), Some(""), true);
                     return;
                 }
@@ -6098,15 +6380,15 @@ impl App {
     }
 
     fn agent_add_key(&mut self, path: &str, key: russh::keys::PrivateKey) {
-        if self.agent_keys.iter().any(|(_, k)| k == key.public_key()) {
+        if self.shared.agent_keys.iter().any(|(_, k)| k == key.public_key()) {
             return;
         }
         if let Err(e) = crate::agent::add(&key) {
             return self.notify(format!("Agent: {e}"));
         }
-        self.agent_keys.push((path.to_string(), key.public_key().clone()));
-        if !self.options.agent_keys.iter().any(|p| p == path) {
-            self.options.agent_keys.push(path.to_string());
+        self.shared.agent_keys.push((path.to_string(), key.public_key().clone()));
+        if !self.shared.options.agent_keys.iter().any(|p| p == path) {
+            self.shared.options.agent_keys.push(path.to_string());
             self.save_options();
         }
     }
@@ -6116,28 +6398,28 @@ impl App {
     /// linking one named after the session if it has none.
     /// Keep `password` as the saved credential of tab `tab`'s session.
     fn save_session_password(&mut self, tab: usize, password: String) -> Result<(), String> {
-        let Some(path) = self.tabs.get(tab).and_then(|t| t.session.clone()) else {
+        let Some(path) = self.win.tabs.get(tab).and_then(|t| t.session.clone()) else {
             return Ok(());
         };
-        let Some(index) = self.store.sessions.iter().position(|s| s.path() == path) else {
+        let Some(index) = self.shared.store.sessions.iter().position(|s| s.path() == path) else {
             return Ok(());
         };
-        let linked = &self.store.sessions[index].credential;
-        let name = if self.options.credentials.iter().any(|c| !linked.is_empty() && c.name == *linked) {
+        let linked = &self.shared.store.sessions[index].credential;
+        let name = if self.shared.options.credentials.iter().any(|c| !linked.is_empty() && c.name == *linked) {
             linked.clone()
         } else {
-            unused_credential_name(&self.options.credentials, &path)
+            unused_credential_name(&self.shared.options.credentials, &path)
         };
         config::set_credential_password(&name, &password).map_err(|e| tr!("Cannot save the password: {}", e))?;
-        if !self.options.credentials.iter().any(|c| c.name == name) {
-            self.options.credentials.push(Credential { name: name.clone(), user: String::new() });
+        if !self.shared.options.credentials.iter().any(|c| c.name == name) {
+            self.shared.options.credentials.push(Credential { name: name.clone(), user: String::new() });
             self.save_options();
         }
-        if self.store.sessions[index].credential != name {
-            self.store.sessions[index].credential = name.clone();
+        if self.shared.store.sessions[index].credential != name {
+            self.shared.store.sessions[index].credential = name.clone();
             self.save_store();
         }
-        for t in self.tabs.iter_mut().filter(|t| t.session.as_deref() == Some(path.as_str())) {
+        for t in self.win.tabs.iter_mut().filter(|t| t.session.as_deref() == Some(path.as_str())) {
             t.target.credential = Some(name.clone());
         }
         let place = if config::master_password_set() { tr!("under the master password") } else { tr!("in the system keychain") };
@@ -6196,7 +6478,7 @@ impl App {
         if def.to_scheme().is_none() {
             return ui.set_sc_error(tr!("Fix the colours first (#rrggbb).").into());
         }
-        self.options.user_schemes.push(def);
+        self.shared.options.user_schemes.push(def);
         self.apply_schemes(ui, None);
         self.scheme_pick(schemes().len() - 1, ui);
     }
@@ -6206,7 +6488,7 @@ impl App {
             return;
         };
         let def = Self::scheme_fields(ui);
-        let old = self.options.user_schemes.get(user).map(|d| d.name.clone()).unwrap_or_default();
+        let old = self.shared.options.user_schemes.get(user).map(|d| d.name.clone()).unwrap_or_default();
         let clash = schemes().iter().any(|s| s.name.eq_ignore_ascii_case(&def.name) && !s.name.eq_ignore_ascii_case(&old));
         let error = if def.name.is_empty() {
             tr!("Enter a name for the scheme.")
@@ -6221,7 +6503,7 @@ impl App {
             return ui.set_sc_error(error.into());
         }
         let renamed = (old != def.name).then(|| (old, def.name.clone()));
-        self.options.user_schemes[user] = def;
+        self.shared.options.user_schemes[user] = def;
         self.apply_schemes(ui, renamed);
         self.scheme_pick(SCHEMES.len() + user, ui);
         self.notify(tr!("Colour scheme saved."));
@@ -6233,7 +6515,7 @@ impl App {
         let Some(scheme) = schemes().get(ui.get_sc_selected().max(0) as usize).copied() else {
             return;
         };
-        self.options.scheme = scheme.name.to_string();
+        self.shared.options.scheme = scheme.name.to_string();
         self.save_options();
         self.follow_default_scheme(scheme);
         ui.set_sc_default(scheme.name.into());
@@ -6242,8 +6524,8 @@ impl App {
 
     /// Tabs without a session-specific scheme follow the default.
     fn follow_default_scheme(&mut self, scheme: &'static crate::terminal::Scheme) {
-        for tab in &mut self.tabs {
-            let session = tab.session.as_ref().and_then(|p| self.store.sessions.iter().find(|s| s.path() == *p));
+        for tab in &mut self.win.tabs {
+            let session = tab.session.as_ref().and_then(|p| self.shared.store.sessions.iter().find(|s| s.path() == *p));
             if session.is_none_or(|s| s.scheme.is_empty()) {
                 tab.terminal.scheme = scheme;
             }
@@ -6252,10 +6534,10 @@ impl App {
     }
 
     fn scheme_delete(&mut self, ui: &MainWindow) {
-        let Some(user) = (ui.get_sc_selected().max(0) as usize).checked_sub(SCHEMES.len()).filter(|u| *u < self.options.user_schemes.len()) else {
+        let Some(user) = (ui.get_sc_selected().max(0) as usize).checked_sub(SCHEMES.len()).filter(|u| *u < self.shared.options.user_schemes.len()) else {
             return;
         };
-        self.options.user_schemes.remove(user);
+        self.shared.options.user_schemes.remove(user);
         self.apply_schemes(ui, None);
         self.scheme_pick(0, ui);
     }
@@ -6264,19 +6546,19 @@ impl App {
     /// the sessions and default that named the old one.
     fn apply_schemes(&mut self, ui: &MainWindow, renamed: Option<(String, String)>) {
         if let Some((old, new)) = &renamed {
-            for s in self.store.sessions.iter_mut().chain(std::iter::once(&mut self.store.default_session)) {
+            for s in self.shared.store.sessions.iter_mut().chain(std::iter::once(&mut self.shared.store.default_session)) {
                 if s.scheme == *old {
                     s.scheme = new.clone();
                 }
             }
-            if self.options.scheme == *old {
-                self.options.scheme = new.clone();
+            if self.shared.options.scheme == *old {
+                self.shared.options.scheme = new.clone();
             }
             self.save_store();
         }
-        let names: Vec<String> = self.tabs.iter().map(|t| t.terminal.scheme.name.to_string()).collect();
-        crate::terminal::set_user_schemes(&self.options.user_schemes);
-        for (tab, name) in self.tabs.iter_mut().zip(names) {
+        let names: Vec<String> = self.win.tabs.iter().map(|t| t.terminal.scheme.name.to_string()).collect();
+        crate::terminal::set_user_schemes(&self.shared.options.user_schemes);
+        for (tab, name) in self.win.tabs.iter_mut().zip(names) {
             let name = match &renamed {
                 Some((old, new)) if *old == name => new.clone(),
                 _ => name,
@@ -6291,6 +6573,7 @@ impl App {
     /// The list in Options > Firewalls.
     fn show_firewall_rows(&self, ui: &MainWindow) {
         let rows: Vec<CredentialRow> = self
+            .shared
             .options
             .firewalls
             .iter()
@@ -6306,8 +6589,8 @@ impl App {
     }
 
     fn firewall_edit(&mut self, index: i32, ui: &MainWindow) {
-        self.editing_firewall = usize::try_from(index).ok().filter(|i| *i < self.options.firewalls.len());
-        let f = self.editing_firewall.map(|i| self.options.firewalls[i].clone()).unwrap_or_default();
+        self.win.editing_firewall = usize::try_from(index).ok().filter(|i| *i < self.shared.options.firewalls.len());
+        let f = self.win.editing_firewall.map(|i| self.shared.options.firewalls[i].clone()).unwrap_or_default();
         ui.set_fw_name(f.name.into());
         ui.set_fw_kind(crate::proxy::Kind::ALL.iter().position(|k| *k == f.kind).unwrap_or(0) as i32);
         ui.set_fw_host(f.host.into());
@@ -6315,7 +6598,7 @@ impl App {
         ui.set_fw_user(f.user.into());
         ui.set_fw_password(SharedString::new());
         ui.set_fw_template(f.template.into());
-        ui.set_fw_has_password(self.editing_firewall.is_some());
+        ui.set_fw_has_password(self.win.editing_firewall.is_some());
         ui.set_fw_error(SharedString::new());
         ui.set_fw_editing(true);
     }
@@ -6330,12 +6613,12 @@ impl App {
             user: ui.get_fw_user().trim().to_string(),
             template: ui.get_fw_template().trim().to_string(),
         };
-        let taken = self.options.firewalls.iter().enumerate().any(|(i, f)| Some(i) != self.editing_firewall && f.name.eq_ignore_ascii_case(&firewall.name));
+        let taken = self.shared.options.firewalls.iter().enumerate().any(|(i, f)| Some(i) != self.win.editing_firewall && f.name.eq_ignore_ascii_case(&firewall.name));
         let problem = firewall.problem().or_else(|| taken.then(|| tr!("A firewall with that name already exists.")));
         if let Some(problem) = problem {
             return ui.set_fw_error(problem.into());
         }
-        let old = self.editing_firewall.map(|i| self.options.firewalls[i].name.clone());
+        let old = self.win.editing_firewall.map(|i| self.shared.options.firewalls[i].name.clone());
         let password = ui.get_fw_password().to_string();
         let saved = if !password.is_empty() && !firewall.user.is_empty() {
             config::set_firewall_password(&firewall.name, &password)
@@ -6350,24 +6633,24 @@ impl App {
         }
         if let Some(old) = old.filter(|o| *o != firewall.name) {
             let _ = config::delete_firewall_password(&old);
-            for s in self.store.sessions.iter_mut().chain(std::iter::once(&mut self.store.default_session)) {
+            for s in self.shared.store.sessions.iter_mut().chain(std::iter::once(&mut self.shared.store.default_session)) {
                 if s.proxy.eq_ignore_ascii_case(&old) {
                     s.proxy = firewall.name.clone();
                 }
             }
             self.save_store();
         }
-        let index = match self.editing_firewall {
+        let index = match self.win.editing_firewall {
             Some(i) => {
-                self.options.firewalls[i] = firewall;
+                self.shared.options.firewalls[i] = firewall;
                 i
             }
             None => {
-                self.options.firewalls.push(firewall);
-                self.options.firewalls.len() - 1
+                self.shared.options.firewalls.push(firewall);
+                self.shared.options.firewalls.len() - 1
             }
         };
-        crate::proxy::set_firewalls(&self.options.firewalls);
+        crate::proxy::set_firewalls(&self.shared.options.firewalls);
         self.save_options();
         self.show_firewall_rows(ui);
         ui.set_firewall_selected(index as i32);
@@ -6375,14 +6658,14 @@ impl App {
     }
 
     fn firewall_remove(&mut self, index: i32, ui: &MainWindow) {
-        let Some(i) = usize::try_from(index).ok().filter(|i| *i < self.options.firewalls.len()) else {
+        let Some(i) = usize::try_from(index).ok().filter(|i| *i < self.shared.options.firewalls.len()) else {
             return;
         };
-        let name = self.options.firewalls.remove(i).name;
+        let name = self.shared.options.firewalls.remove(i).name;
         let _ = config::delete_firewall_password(&name);
-        crate::proxy::set_firewalls(&self.options.firewalls);
+        crate::proxy::set_firewalls(&self.shared.options.firewalls);
         self.save_options();
-        let users = self.store.sessions.iter().filter(|s| s.proxy.eq_ignore_ascii_case(&name)).count();
+        let users = self.shared.store.sessions.iter().filter(|s| s.proxy.eq_ignore_ascii_case(&name)).count();
         if users > 0 {
             self.notify(format!("{users} sessions still name the firewall \"{name}\" and will not connect until their Proxy is changed."));
         }
@@ -6393,19 +6676,19 @@ impl App {
     /// The list in Tools > Credentials Manager.
     fn show_credential_rows(&self, ui: &MainWindow) {
         let rows: Vec<CredentialRow> =
-            self.options.credentials.iter().map(|c| CredentialRow { name: c.name.clone().into(), user: c.user.clone().into() }).collect();
+            self.shared.options.credentials.iter().map(|c| CredentialRow { name: c.name.clone().into(), user: c.user.clone().into() }).collect();
         ui.set_credential_rows(ModelRc::new(VecModel::from(rows)));
     }
 
     /// Open the credential editor for row `index`, or for a new credential when it is -1.
     fn credential_edit(&mut self, index: i32, ui: &MainWindow) {
-        self.editing_credential = usize::try_from(index).ok().filter(|i| *i < self.options.credentials.len());
-        let c = self.editing_credential.map(|i| self.options.credentials[i].clone()).unwrap_or_default();
+        self.win.editing_credential = usize::try_from(index).ok().filter(|i| *i < self.shared.options.credentials.len());
+        let c = self.win.editing_credential.map(|i| self.shared.options.credentials[i].clone()).unwrap_or_default();
         ui.set_cred_name(c.name.into());
         ui.set_cred_user(c.user.into());
         ui.set_cred_password(SharedString::new());
         ui.set_cred_confirm(SharedString::new());
-        ui.set_cred_has_password(self.editing_credential.is_some());
+        ui.set_cred_has_password(self.win.editing_credential.is_some());
         ui.set_cred_error(SharedString::new());
         ui.set_cred_editing(true);
     }
@@ -6413,9 +6696,9 @@ impl App {
     fn credential_ok(&mut self, ui: &MainWindow) {
         let name = ui.get_cred_name().trim().to_string();
         let (password, confirm) = (ui.get_cred_password(), ui.get_cred_confirm());
-        let old = self.editing_credential.map(|i| self.options.credentials[i].name.clone());
+        let old = self.win.editing_credential.map(|i| self.shared.options.credentials[i].name.clone());
         let renamed = old.clone().filter(|o| *o != name);
-        let taken = self.options.credentials.iter().enumerate().any(|(i, c)| Some(i) != self.editing_credential && c.name == name);
+        let taken = self.shared.options.credentials.iter().enumerate().any(|(i, c)| Some(i) != self.win.editing_credential && c.name == name);
         let error = if name.is_empty() {
             tr!("Enter a name for the credential.")
         } else if taken {
@@ -6441,18 +6724,18 @@ impl App {
         }
         if let Some(old) = &renamed {
             let _ = config::delete_credential_password(old);
-            rename_credential(&mut self.store, old, &name);
+            rename_credential(&mut self.shared.store, old, &name);
             self.save_store();
         }
         let credential = Credential { name, user: ui.get_cred_user().trim().to_string() };
-        let index = match self.editing_credential {
+        let index = match self.win.editing_credential {
             Some(i) => {
-                self.options.credentials[i] = credential;
+                self.shared.options.credentials[i] = credential;
                 i
             }
             None => {
-                self.options.credentials.push(credential);
-                self.options.credentials.len() - 1
+                self.shared.options.credentials.push(credential);
+                self.shared.options.credentials.len() - 1
             }
         };
         self.save_options();
@@ -6462,14 +6745,14 @@ impl App {
     }
 
     fn credential_remove(&mut self, index: i32, ui: &MainWindow) {
-        let Some(i) = usize::try_from(index).ok().filter(|i| *i < self.options.credentials.len()) else {
+        let Some(i) = usize::try_from(index).ok().filter(|i| *i < self.shared.options.credentials.len()) else {
             return;
         };
-        let name = self.options.credentials.remove(i).name;
+        let name = self.shared.options.credentials.remove(i).name;
         if let Err(e) = config::delete_credential_password(&name) {
             self.notify(tr!("The password of \"{}\" could not be removed from the keychain: {}", name, e));
         }
-        rename_credential(&mut self.store, &name, "");
+        rename_credential(&mut self.shared.store, &name, "");
         self.save_store();
         self.save_options();
         self.show_credential_rows(ui);
@@ -6478,14 +6761,14 @@ impl App {
 
     /// The Port Forwarding table in Session Options.
     fn show_forwards(&self, ui: &MainWindow) {
-        let rows: Vec<ForwardRow> = self.so_forwards.iter().map(forward_row).collect();
+        let rows: Vec<ForwardRow> = self.win.so_forwards.iter().map(forward_row).collect();
         ui.set_so_forward_rows(ModelRc::new(VecModel::from(rows)));
     }
 
     /// Open the port forward properties for row `index`, or for a new forward when it is -1.
     fn forward_edit(&mut self, index: i32, ui: &MainWindow) {
-        self.editing_forward = usize::try_from(index).ok().filter(|i| *i < self.so_forwards.len());
-        let f = self.editing_forward.map(|i| self.so_forwards[i].clone()).unwrap_or_default();
+        self.win.editing_forward = usize::try_from(index).ok().filter(|i| *i < self.win.so_forwards.len());
+        let f = self.win.editing_forward.map(|i| self.win.so_forwards[i].clone()).unwrap_or_default();
         let port = |p: u16| if p == 0 { SharedString::new() } else { p.to_string().into() };
         ui.set_fwd_name(f.name.into());
         ui.set_fwd_kind(f.kind as i32);
@@ -6521,14 +6804,14 @@ impl App {
         if let Some(problem) = forward.problem() {
             return ui.set_fwd_error(problem.into());
         }
-        let index = match self.editing_forward {
+        let index = match self.win.editing_forward {
             Some(i) => {
-                self.so_forwards[i] = forward;
+                self.win.so_forwards[i] = forward;
                 i
             }
             None => {
-                self.so_forwards.push(forward);
-                self.so_forwards.len() - 1
+                self.win.so_forwards.push(forward);
+                self.win.so_forwards.len() - 1
             }
         };
         self.show_forwards(ui);
@@ -6539,19 +6822,19 @@ impl App {
     /// Options > Session Options: the active tab's saved session, or a new
     /// session prefilled from the tab and linked to it when saved.
     fn session_options_for_active(&mut self, ui: &MainWindow) {
-        let Some(tab) = self.tabs.get(self.active) else {
+        let Some(tab) = self.win.tabs.get(self.win.active) else {
             return;
         };
-        let stored = tab.session.as_ref().and_then(|p| self.store.sessions.iter().position(|s| s.path() == *p));
+        let stored = tab.session.as_ref().and_then(|p| self.shared.store.sessions.iter().position(|s| s.path() == *p));
         match stored {
             Some(i) => {
-                let session = self.store.sessions[i].clone();
+                let session = self.shared.store.sessions[i].clone();
                 self.show_session_options(ui, &session, Some(i), None);
             }
             None => {
-                let name = sessions::unique_name(&self.store, "", &tab.target.name_base());
-                let session = session_from_target(&tab.target, name, &self.store.default_session);
-                let active = Some(self.active);
+                let name = sessions::unique_name(&self.shared.store, "", &tab.target.name_base());
+                let session = session_from_target(&tab.target, name, &self.shared.store.default_session);
+                let active = Some(self.win.active);
                 self.show_session_options(ui, &session, None, active);
             }
         }
@@ -6669,7 +6952,7 @@ impl App {
             let result = made.map_err(anyhow::Error::from).and_then(|()| ssh::generate_key_of(kind, &target, &passphrase, &comment));
             let _ = tx.send(result.map_err(|e| e.to_string()));
         });
-        self.keygen = Some((path, rx));
+        self.win.keygen = Some((path, rx));
         ui.set_kg_error(SharedString::new());
         ui.set_kg_busy(true);
     }
@@ -6677,34 +6960,37 @@ impl App {
     /// Look for a new release in the background; `asked` reports the outcome
     /// in About even when there is nothing new or the check fails.
     fn check_updates(&mut self, ui: &MainWindow, asked: bool) {
-        if !SELF_UPDATE || self.update_check.is_some() {
+        if !SELF_UPDATE || self.shared.update_check.is_some() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(update::latest_tag(update::RELEASES).map_err(|e| e.to_string()));
         });
-        self.update_check = Some((asked, rx));
+        self.shared.update_check = Some((self.win.id, asked, rx));
         if asked {
             ui.set_update_status(tr!("Checking for a new version…").into());
         }
     }
 
     fn update_done(&mut self, ui: &MainWindow) {
-        let Some((asked, rx)) = &self.update_check else {
+        let Some((owner, asked, rx)) = &self.shared.update_check else {
             return;
         };
+        if *owner != self.win.id {
+            return;
+        }
         let (asked, result) = match rx.try_recv() {
             Ok(result) => (*asked, result),
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(_) => (*asked, Err("the check stopped".to_string())),
         };
-        self.update_check = None;
+        self.shared.update_check = None;
         let current = env!("CARGO_PKG_VERSION");
         let status = match result {
             Ok(tag) => {
-                self.next_update_check = Instant::now() + UPDATE_EVERY;
-                self.options.last_update_check = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+                self.shared.next_update_check = Instant::now() + UPDATE_EVERY;
+                self.shared.options.last_update_check = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 self.save_options();
                 if update::is_newer(&tag, current) {
                     let version = tag.trim_start_matches('v').to_string();
@@ -6730,7 +7016,7 @@ impl App {
         let Ok(exe) = std::env::current_exe() else {
             return;
         };
-        if !SELF_UPDATE || self.update_install.is_some() || version.is_empty() {
+        if !SELF_UPDATE || self.shared.update_install.is_some() || version.is_empty() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
@@ -6738,7 +7024,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(update::prepare(kind, &version, &exe).map_err(|e| format!("{e:#}")));
         });
-        self.update_install = Some((kind, rx));
+        self.shared.update_install = Some((self.win.id, kind, rx));
         ui.set_update_installable(false);
         ui.set_update_status(format!("Downloading OpenCRT {shown}…").into());
         ui.set_dialog(DIALOG_ABOUT);
@@ -6746,18 +7032,21 @@ impl App {
 
     /// The download is checked (and on macOS in place): start it and quit.
     fn install_done(&mut self, ui: &MainWindow) {
-        let Some((kind, rx)) = &self.update_install else {
+        let Some((owner, kind, rx)) = &self.shared.update_install else {
             return;
         };
+        if *owner != self.win.id {
+            return;
+        }
         let (kind, result) = match rx.try_recv() {
             Ok(result) => (*kind, result),
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(_) => (*kind, Err("the download stopped".to_string())),
         };
-        self.update_install = None;
+        self.shared.update_install = None;
         match result.and_then(|path| update::launch(kind, &path).map_err(|e| format!("{e:#}"))) {
             Ok(()) => {
-                let _ = slint::quit_event_loop();
+                self.shared.pending_exit = true;
             }
             Err(e) => {
                 ui.set_update_installable(true);
@@ -6768,73 +7057,44 @@ impl App {
 
     /// Run `script` on tab `id` once Python is downloaded (Windows, macOS).
     fn get_python(&mut self, id: u64, script: PathBuf) {
-        self.python_waiting.push((id, script));
-        if self.python_download.is_some() {
+        self.shared.python_waiting.push((id, script));
+        if self.shared.python_download.is_some() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(python::fetch().map_err(|e| format!("{e:#}")));
         });
-        self.python_download = Some(rx);
+        self.shared.python_download = Some(rx);
         self.notify(tr!("Downloading Python for Python scripts (once) from its official site..."));
-    }
-
-    fn python_download_done(&mut self) {
-        for tab in &mut self.tabs {
-            if let Some(script) = tab.wants_python.take() {
-                self.python_waiting.push((tab.id, script));
-            }
-        }
-        if self.python_download.is_none() {
-            if let Some((id, script)) = self.python_waiting.pop() {
-                self.get_python(id, script);
-            }
-            return;
-        }
-        let Some(rx) = &self.python_download else {
-            return;
-        };
-        let result = match rx.try_recv() {
-            Ok(result) => result,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(_) => Err("the download stopped".to_string()),
-        };
-        self.python_download = None;
-        for (id, script) in std::mem::take(&mut self.python_waiting) {
-            let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
-                continue;
-            };
-            if let Err(e) = result.clone().and_then(|_| tab.start_script(&script)) {
-                tab.terminal.feed(format!("\r\n\x1b[33mScript {}: cannot get Python: {e}\x1b[0m\r\n", file_name(&script)).as_bytes());
-                tab.dirty = true;
-            }
-        }
     }
 
     /// Settings Sync on Windows without git: fetch Git for Windows' installer.
     fn get_git(&mut self, ui: &MainWindow) {
-        if self.git_download.is_some() {
+        if self.shared.git_download.is_some() {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(update::download_git_for_windows().map_err(|e| format!("{e:#}")));
         });
-        self.git_download = Some(rx);
+        self.shared.git_download = Some((self.win.id, rx));
         ui.set_go_git_status(tr!("Downloading Git for Windows from its official releases...").into());
     }
 
     fn git_download_done(&mut self, ui: &MainWindow) {
-        let Some(rx) = &self.git_download else {
+        let Some((owner, rx)) = &self.shared.git_download else {
             return;
         };
+        if *owner != self.win.id {
+            return;
+        }
         let result = match rx.try_recv() {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(_) => Err("the download stopped".to_string()),
         };
-        self.git_download = None;
+        self.shared.git_download = None;
         let status = match result.and_then(|path| update::shell_open(&path, "").map_err(|e| format!("{e:#}"))) {
             Ok(()) => tr!("Git's installer is running: finish it, then press OK."),
             Err(e) => tr!("Could not get Git for Windows: {}. It is also at git-scm.com.", e),
@@ -6844,7 +7104,7 @@ impl App {
 
     /// A key being created in the background has finished.
     fn keygen_done(&mut self, ui: &MainWindow) {
-        let Some((path, rx)) = &self.keygen else {
+        let Some((path, rx)) = &self.win.keygen else {
             return;
         };
         let result = match rx.try_recv() {
@@ -6853,11 +7113,11 @@ impl App {
             Err(_) => Err("key creation stopped".to_string()),
         };
         let path = path.clone();
-        self.keygen = None;
+        self.win.keygen = None;
         ui.set_kg_busy(false);
         match result {
             Ok(public) => {
-                let copied = self.clipboard.as_mut().is_some_and(|c| c.set_text(public).is_ok());
+                let copied = self.win.clipboard.as_mut().is_some_and(|c| c.set_text(public).is_ok());
                 let note = if copied { tr!("; public key copied to the clipboard") } else { String::new() };
                 self.notify(tr!("Created {} and .pub{}.", path.display(), note));
                 if ui.get_dialog() == DIALOG_KEYGEN {
@@ -6876,7 +7136,7 @@ impl App {
         let key = match ssh::read_private_key(&path, passphrase.as_deref()) {
             Ok(key) => key,
             Err(e) if passphrase.is_none() && e.to_string().to_lowercase().contains("encrypted") => {
-                self.script_dialog = Some(ScriptAnswer::ConvertPassphrase(path.clone()));
+                self.win.script_dialog = Some(ScriptAnswer::ConvertPassphrase(path.clone()));
                 return show_script_dialog(ui, &tr!("Convert Private Key"), &tr!("Passphrase for {}:", path.display()), Some(""), true);
             }
             Err(e) => return self.notify(tr!("Cannot read {}: {}", path.display(), e)),
@@ -6912,7 +7172,7 @@ impl App {
         let result = std::fs::metadata(&path).and_then(|m| {
             if m.len() > 10 << 20 { Err(std::io::Error::other("larger than 10 MB; use SFTP for big files")) } else { std::fs::read(&path) }
         });
-        match (result, self.tabs.get_mut(self.active)) {
+        match (result, self.win.tabs.get_mut(self.win.active)) {
             (Ok(bytes), Some(tab)) if tab.state == State::Connected => {
                 let size = bytes.len();
                 tab.send(bytes);
@@ -6926,7 +7186,7 @@ impl App {
 
     /// Transfer > Receive ASCII: copy the active tab's output into a file until stopped.
     fn receive_ascii(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let Some(tab) = self.win.tabs.get_mut(self.win.active) else { return };
         if let Some((_, path)) = tab.capture.take() {
             return self.notify(tr!("Stopped receiving into {}.", path.display()));
         }
@@ -6955,10 +7215,10 @@ impl App {
                 std::fs::read(&path)
             }
         });
-        match (result, self.tabs.get_mut(self.active)) {
+        match (result, self.win.tabs.get_mut(self.win.active)) {
             (Ok(bytes), Some(tab)) if tab.state == State::Connected => {
                 let text = String::from_utf8_lossy(&bytes);
-                let o = &self.options;
+                let o = &self.shared.options;
                 if let Some(pacer) = input::Pacer::new(&text, o.send_char_delay_ms, o.send_line_delay_ms, &o.send_wait_prompt) {
                     tab.pacer = Some(pacer);
                     return;
@@ -6976,15 +7236,15 @@ impl App {
     /// carries on across reconnects until stopped.
     /// Open what a command line asks for (at start-up, or handed over by `/T`).
     fn open_args(&mut self, args: &[String], ui: &MainWindow) {
-        let before = self.tabs.len();
+        let before = self.win.tabs.len();
         match parse_args(args) {
             Some(target) if target.problem().is_none() => self.open_tab(target, None),
-            Some(target) => show_quick_connect(ui, &target),
+            Some(target) => show_quick_connect(ui, &target, true),
             None => {}
         }
-        match session_arg(args, &self.store).map(|r| r.cloned()) {
+        match session_arg(args, &self.shared.store).map(|r| r.cloned()) {
             Some(Ok(session)) => {
-                let target = Target::from_session(&session, &self.options.credentials);
+                let target = Target::from_session(&session, &self.shared.options.credentials);
                 self.open_tab(target, Some(&session));
             }
             Some(Err(e)) => self.notify(e),
@@ -6992,7 +7252,7 @@ impl App {
         }
         let log = args.iter().position(|a| a.eq_ignore_ascii_case("/LOG")).and_then(|i| args.get(i + 1));
         if let Some(path) = log.map(|l| PathBuf::from(config::expand_env(l))) {
-            for tab in &mut self.tabs[before..] {
+            for tab in &mut self.win.tabs[before..] {
                 match SessionLog::open(&path, tab.log_timestamps, tab.log_raw) {
                     Ok(log) => (tab.log, tab.log_path) = (Some(log), Some(path.clone())),
                     Err(e) => return self.notify(tr!("Cannot open {}: {}", path.display(), e)),
@@ -7003,7 +7263,7 @@ impl App {
 
     /// File > Record Session / Stop Recording for the active tab (asciicast v2).
     fn toggle_cast(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.win.tabs.get_mut(self.win.active) else {
             return;
         };
         if let Some((_, path)) = tab.cast.take() {
@@ -7028,7 +7288,7 @@ impl App {
     }
 
     fn toggle_log(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.win.tabs.get_mut(self.win.active) else {
             return;
         };
         if let Some(path) = tab.log_path.take() {
@@ -7066,7 +7326,7 @@ impl App {
                 Vec::new()
             }
         };
-        self.host_key_lines = list.iter().map(|h| h.line).collect();
+        self.win.host_key_lines = list.iter().map(|h| h.line).collect();
         let rows: Vec<SharedString> =
             list.iter().map(|h| format!("{}    {}    {}", h.hosts, h.algorithm, h.fingerprint).into()).collect();
         ui.set_host_keys(ModelRc::new(VecModel::from(rows)));
@@ -7085,8 +7345,8 @@ impl App {
         else {
             return;
         };
-        match config::save_sessions(&path, &self.store) {
-            Ok(()) => self.notify(tr!("Exported {} sessions to {}.", self.store.sessions.len(), path.display())),
+        match config::save_sessions(&path, &self.shared.store) {
+            Ok(()) => self.notify(tr!("Exported {} sessions to {}.", self.shared.store.sessions.len(), path.display())),
             Err(e) => self.notify(tr!("Cannot export to {}: {}", path.display(), format!("{:#}", e))),
         }
     }
@@ -7115,12 +7375,12 @@ impl App {
             let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             std::fs::read(path)
                 .map_err(|e| e.to_string())
-                .and_then(|bytes| sessions::from_rdp_file(&sessions::decode_text(&bytes), &name, &self.store.default_session))
+                .and_then(|bytes| sessions::from_rdp_file(&sessions::decode_text(&bytes), &name, &self.shared.store.default_session))
                 .map(|session| SessionStore { sessions: vec![session], ..Default::default() })
         } else {
             std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
-                .and_then(|text| sessions::from_delimited(&text, &self.store.default_session))
+                .and_then(|text| sessions::from_delimited(&text, &self.shared.store.default_session))
                 .map(|(sessions, ignored)| {
                     if !ignored.is_empty() {
                         note = format!(" Ignored columns: {}.", ignored.join(", "));
@@ -7132,8 +7392,8 @@ impl App {
             Ok(other) => other,
             Err(e) => return self.notify(tr!("Cannot import {}: {}", path.display(), e)),
         };
-        let (added, skipped) = sessions::merge(&mut self.store, other);
-        self.expanded.extend(sessions::all_folders(&self.store));
+        let (added, skipped) = sessions::merge(&mut self.shared.store, other);
+        self.win.expanded.extend(sessions::all_folders(&self.shared.store));
         self.save_store();
         let existed = if skipped > 0 { tr!("; already there: {}", skipped) } else { String::new() };
         self.notify(tr!("Imported {} sessions from {}{}.{}", added, path.display(), existed, note));
@@ -7161,21 +7421,21 @@ impl App {
         let local_user = std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_default();
         let (mut added, mut skipped) = (0, 0);
         for mut session in sessions::from_ssh_config(&text, FOLDER, &home.display().to_string()) {
-            if self.store.sessions.iter().any(|s| s.path() == session.path()) {
+            if self.shared.store.sessions.iter().any(|s| s.path() == session.path()) {
                 skipped += 1;
                 continue;
             }
             if session.user.is_empty() {
                 session.user = local_user.clone();
             }
-            self.store.sessions.push(session);
+            self.shared.store.sessions.push(session);
             added += 1;
         }
         if added > 0 {
-            if !self.store.folders.iter().any(|f| f == FOLDER) {
-                self.store.folders.push(FOLDER.into());
+            if !self.shared.store.folders.iter().any(|f| f == FOLDER) {
+                self.shared.store.folders.push(FOLDER.into());
             }
-            self.expanded.insert(FOLDER.into());
+            self.win.expanded.insert(FOLDER.into());
             self.save_store();
         }
         let existed = if skipped > 0 { tr!("; already there: {}", skipped) } else { String::new() };
@@ -7199,8 +7459,8 @@ impl App {
             Err(e) => return self.notify(e),
         };
         let converted_scripts = convert_imported_logon_scripts(&mut found.sessions);
-        let (added, skipped) = sessions::merge(&mut self.store, found);
-        self.expanded.insert("SecureCRT".into());
+        let (added, skipped) = sessions::merge(&mut self.shared.store, found);
+        self.win.expanded.insert("SecureCRT".into());
         self.save_store();
         let existed = if skipped > 0 { tr!("; already there: {}", skipped) } else { String::new() };
         let other = if not_imported > 0 { tr!("; not imported (unreadable or unsupported protocol): {}", not_imported) } else { String::new() };
@@ -7208,11 +7468,11 @@ impl App {
         let home = std::env::home_dir().map(|h| h.display().to_string()).unwrap_or_default();
         let found = sessions::securecrt_extras(root.parent().unwrap_or(&root), &home);
         // The same button imported again (even with another colour) is not added twice.
-        let have = |b: &config::BarButton| self.options.buttons.iter().any(|o| (&o.bar, &o.label, o.kind, &o.text) == (&b.bar, &b.label, b.kind, &b.text));
+        let have = |b: &config::BarButton| self.shared.options.buttons.iter().any(|o| (&o.bar, &o.label, o.kind, &o.text) == (&b.bar, &b.label, b.kind, &b.text));
         let buttons: Vec<_> = found.buttons.into_iter().filter(|b| !have(b)).collect();
         let known_bars = self.bar_names();
         let bars: Vec<_> = found.bars.into_iter().filter(|b| !known_bars.iter().any(|k| k.eq_ignore_ascii_case(b))).collect();
-        let known = render::keyword_set_names(&self.options.keywords);
+        let known = render::keyword_set_names(&self.shared.options.keywords);
         let sets: Vec<_> = found.keyword_sets.into_iter().filter(|(name, _)| !known.contains(name)).collect();
         let mut extras = String::new();
         if !buttons.is_empty() || !bars.is_empty() || !sets.is_empty() {
@@ -7220,14 +7480,14 @@ impl App {
             if found.left_out > 0 {
                 extras += &tr!(" Buttons left out (SecureCRT menu functions): {}.", found.left_out);
             }
-            self.options.button_bars.extend(bars);
-            self.options.buttons.extend(buttons);
+            self.shared.options.button_bars.extend(bars);
+            self.shared.options.buttons.extend(buttons);
             for (name, lines) in sets {
-                self.options.keywords.push(format!("[{name}]"));
-                self.options.keywords.extend(lines);
+                self.shared.options.keywords.push(format!("[{name}]"));
+                self.shared.options.keywords.extend(lines);
             }
-            self.renderer.set_keywords(&self.options.keywords);
-            self.shown_bar = None;
+            self.win.renderer.set_keywords(&self.shared.options.keywords);
+            self.win.shown_bar = None;
             self.save_options();
         }
         if converted_scripts > 0 {
@@ -7235,18 +7495,18 @@ impl App {
         }
         self.notify(tr!("Imported {} sessions from {}{}{}.{}", added, root.display(), existed, other, extras));
         // Saved passwords of sessions that have no credential yet: ask for SecureCRT's passphrase.
-        self.securecrt_passwords = passwords
+        self.win.securecrt_passwords = passwords
             .into_iter()
-            .filter(|(path, _)| self.store.sessions.iter().any(|s| s.path() == *path && s.credential.is_empty()))
+            .filter(|(path, _)| self.shared.store.sessions.iter().any(|s| s.path() == *path && s.credential.is_empty()))
             .collect();
-        if !self.securecrt_passwords.is_empty() {
-            self.pending_menus.push("securecrt-passwords".into());
+        if !self.win.securecrt_passwords.is_empty() {
+            self.win.pending_menus.push("securecrt-passwords".into());
         }
     }
 
     /// Script > Run: run a script file in the active session.
     fn run_script_file(&mut self) {
-        if self.tabs.is_empty() {
+        if self.win.tabs.is_empty() {
             return self.notify(tr!("Run Script: open a session first."));
         }
         let Some(path) = scripts_dialog().set_title(tr!("Run Script")).add_filter(tr!("Scripts"), &["rhai", "py", "txt", "script"]).add_filter(tr!("All files"), &["*"]).pick_file() else {
@@ -7258,11 +7518,11 @@ impl App {
     /// File > Snapshots > Save: the open saved sessions, their tab groups and
     /// the layout, under `name` (replacing a snapshot of that name).
     fn save_snapshot(&mut self, name: &str) {
-        let open: Vec<&Tab> = self.tabs.iter().filter(|t| t.session.is_some()).collect();
+        let open: Vec<&Tab> = self.win.tabs.iter().filter(|t| t.session.is_some()).collect();
         if open.is_empty() {
             return self.notify(tr!("Snapshots keep saved sessions; none are open."));
         }
-        let layout = match self.layout {
+        let layout = match self.win.layout {
             Layout::Tabs => "tabs",
             Layout::Columns => "columns",
             Layout::Rows => "rows",
@@ -7274,32 +7534,32 @@ impl App {
             layout: layout.into(),
         };
         let count = snapshot.sessions.len();
-        self.options.snapshots.retain(|s| !s.name.eq_ignore_ascii_case(name));
-        self.options.snapshots.push(snapshot);
+        self.shared.options.snapshots.retain(|s| !s.name.eq_ignore_ascii_case(name));
+        self.shared.options.snapshots.push(snapshot);
         self.save_options();
         self.notify(tr!("Saved the snapshot \"{}\" ({} sessions).", name, count));
     }
 
     /// File > Snapshots > (name): open its sessions in their groups and layout.
     fn open_snapshot(&mut self, index: usize, ui: &MainWindow) {
-        let Some(snapshot) = self.options.snapshots.get(index).cloned() else {
+        let Some(snapshot) = self.shared.options.snapshots.get(index).cloned() else {
             return;
         };
         // New groups go to the right of any already open.
-        let base = if self.tabs.is_empty() { 0 } else { group_count(&self.tabs) };
+        let base = if self.win.tabs.is_empty() { 0 } else { group_count(&self.win.tabs) };
         let mut missing = 0;
         for (i, path) in snapshot.sessions.iter().enumerate() {
-            let Some(session) = self.store.sessions.iter().find(|s| s.path() == *path).cloned() else {
+            let Some(session) = self.shared.store.sessions.iter().find(|s| s.path() == *path).cloned() else {
                 missing += 1;
                 continue;
             };
-            self.open_tab(Target::from_session(&session, &self.options.credentials), Some(&session));
-            if let Some(tab) = self.tabs.last_mut() {
+            self.open_tab(Target::from_session(&session, &self.shared.options.credentials), Some(&session));
+            if let Some(tab) = self.win.tabs.last_mut() {
                 tab.group = base + snapshot.groups.get(i).copied().unwrap_or(0);
             }
         }
-        compact_groups(&mut self.tabs);
-        self.layout = match snapshot.layout.as_str() {
+        compact_groups(&mut self.win.tabs);
+        self.win.layout = match snapshot.layout.as_str() {
             "columns" => Layout::Columns,
             "rows" => Layout::Rows,
             _ => Layout::Tabs,
@@ -7311,20 +7571,20 @@ impl App {
     }
 
     fn show_snapshots(&self, ui: &MainWindow) {
-        let names: Vec<SharedString> = self.options.snapshots.iter().map(|s| s.name.clone().into()).collect();
+        let names: Vec<SharedString> = self.shared.options.snapshots.iter().map(|s| s.name.clone().into()).collect();
         ui.set_snapshots(ModelRc::new(VecModel::from(names)));
     }
 
     /// Command Window: send to the active tab (0), all tabs (1) or the tabs on
     /// screen (2). False when no connected tab got it.
     fn send_to(&mut self, target: i32, bytes: Vec<u8>) -> bool {
-        let on_screen: Vec<usize> = self.panes.iter().map(|p| p.tab).collect();
+        let on_screen: Vec<usize> = self.win.panes.iter().map(|p| p.tab).collect();
         let mut sent = false;
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
+        for (i, tab) in self.win.tabs.iter_mut().enumerate() {
             let wanted = match target {
                 1 => true,
                 2 => on_screen.contains(&i),
-                _ => i == self.active,
+                _ => i == self.win.active,
             };
             if wanted && tab.state == State::Connected && tab.lock.is_none() {
                 tab.last_input = Instant::now();
@@ -7340,9 +7600,9 @@ impl App {
 
     /// The saved keywords, then the ad hoc words (in blue) on top.
     fn apply_keywords(&mut self) {
-        self.renderer.set_keywords(&self.options.keywords);
-        self.renderer.set_adhoc(&self.adhoc);
-        for tab in &mut self.tabs {
+        self.win.renderer.set_keywords(&self.shared.options.keywords);
+        self.win.renderer.set_adhoc(&self.win.adhoc);
+        for tab in &mut self.win.tabs {
             tab.dirty = true;
         }
     }
@@ -7352,12 +7612,12 @@ impl App {
         let text = ui.get_scratch_text().to_string();
         match name {
             "next" => {
-                let Some((start, end)) = nth_line(&text, self.scratch_line).or_else(|| nth_line(&text, 0)) else {
+                let Some((start, end)) = nth_line(&text, self.win.scratch_line).or_else(|| nth_line(&text, 0)) else {
                     return;
                 };
                 let line = text[start..end].to_string();
                 if self.send_to(ui.get_cw_target(), format!("{line}\r").into_bytes()) {
-                    self.scratch_line = text[..start].matches('\n').count() + 1;
+                    self.win.scratch_line = text[..start].matches('\n').count() + 1;
                     ui.set_scratch_sel_start(start as i32);
                     ui.set_scratch_sel_end(end as i32);
                     ui.set_scratch_sel_serial(ui.get_scratch_sel_serial() + 1);
@@ -7376,7 +7636,7 @@ impl App {
                     match std::fs::read_to_string(&path) {
                         Ok(text) => {
                             ui.set_scratch_text(text.into());
-                            self.scratch_line = 0;
+                            self.win.scratch_line = 0;
                         }
                         Err(e) => self.notify(tr!("Cannot read {}: {}", path.display(), e)),
                     }
@@ -7403,7 +7663,7 @@ impl App {
                 }
             }
             ActionKind::Script => self.run_script_path(Path::new(text.trim())),
-            ActionKind::Menu => self.pending_menus.push(text.trim().to_string()),
+            ActionKind::Menu => self.win.pending_menus.push(text.trim().to_string()),
             ActionKind::Run => {
                 let args = crate::forward::split_args(text);
                 let Some((program, rest)) = args.split_first() else {
@@ -7417,7 +7677,7 @@ impl App {
                 }
             }
             ActionKind::Telnet => {
-                let tab = self.tabs.get(self.active).filter(|t| t.target.protocol == Protocol::Telnet && t.state == State::Connected);
+                let tab = self.win.tabs.get(self.win.active).filter(|t| t.target.protocol == Protocol::Telnet && t.state == State::Connected);
                 match (tab.and_then(|t| t.ssh.as_ref()), input::telnet_command(text)) {
                     (Some(ssh), Some(code)) => ssh.send_telnet(code),
                     (None, _) => self.notify(tr!("Telnet commands need a connected Telnet session.")),
@@ -7430,12 +7690,12 @@ impl App {
     /// Run a script file (Rhai or the simple format) in the active tab.
     fn run_script_path(&mut self, path: &Path) {
         let name = file_name(path);
-        if self.tabs.is_empty() {
+        if self.win.tabs.is_empty() {
             return self.notify(tr!("Script {}: open a session first.", name));
         }
         let path = PathBuf::from(config::expand_env(&path.to_string_lossy()));
-        if is_python(&path) && python::program(&self.options.python).is_none() {
-            if let Some(id) = self.tabs.get(self.active).map(|t| t.id) {
+        if is_python(&path) && python::program(&self.shared.options.python).is_none() {
+            if let Some(id) = self.win.tabs.get(self.win.active).map(|t| t.id) {
                 self.get_python(id, path);
             }
             return;
@@ -7450,7 +7710,7 @@ impl App {
             }
             return;
         }
-        if self.tabs.get(self.active).is_none_or(|t| t.state == State::Closed) {
+        if self.win.tabs.get(self.win.active).is_none_or(|t| t.state == State::Closed) {
             return self.notify(tr!("Run Script: no connected session."));
         }
         match load_script(&path) {
@@ -7469,7 +7729,7 @@ impl App {
     /// "check", "run", "close"); "show" opens it.
     fn script_editor(&mut self, act: &str, ui: &MainWindow) {
         let text = ui.get_se_text().to_string();
-        let name = self.script_file.as_deref().map_or(tr!("New script"), file_name);
+        let name = self.win.script_file.as_deref().map_or(tr!("New script"), file_name);
         let dialog = || rfd::FileDialog::new().add_filter(tr!("Rhai scripts"), &["rhai"]);
         let message = match act {
             "show" => String::new(),
@@ -7477,7 +7737,7 @@ impl App {
                 Some(path) => match read_script(&path) {
                     Ok(source) => {
                         ui.set_se_text(source.into());
-                        self.script_file = Some(path);
+                        self.win.script_file = Some(path);
                         String::new()
                     }
                     Err(e) => tr!("Cannot open {}: {}", path.display(), e),
@@ -7485,7 +7745,7 @@ impl App {
                 None => return,
             },
             "save" | "save-as" => {
-                let path = match self.script_file.clone().filter(|_| act == "save") {
+                let path = match self.win.script_file.clone().filter(|_| act == "save") {
                     Some(path) => path,
                     None => match dialog().set_title("Save Script").set_file_name("script.rhai").save_file() {
                         Some(path) => path,
@@ -7494,7 +7754,7 @@ impl App {
                 };
                 match std::fs::write(&path, &text) {
                     Ok(()) => {
-                        self.script_file = Some(path.clone());
+                        self.win.script_file = Some(path.clone());
                         tr!("Saved {}.", path.display())
                     }
                     Err(e) => tr!("Cannot save {}: {}", path.display(), e),
@@ -7504,7 +7764,7 @@ impl App {
                 Err(e) => format!("Error: {e}"),
                 Ok(()) if act == "check" => tr!("No syntax errors."),
                 Ok(()) => {
-                    let path = self.script_file.clone();
+                    let path = self.win.script_file.clone();
                     if let Some(tab) = self.active_tab() {
                         tab.rhai = Some(rhaiscript::Script::start(&name, path, text, Vec::new(), tab.script_folders()));
                         tab.status = tr!("Running script {}...", name);
@@ -7518,7 +7778,7 @@ impl App {
                 return ui.invoke_focus_terminal();
             }
         };
-        let name = self.script_file.as_deref().map_or(tr!("New script"), file_name);
+        let name = self.win.script_file.as_deref().map_or(tr!("New script"), file_name);
         ui.set_se_title(format!("Script Editor - {name}").into());
         ui.set_se_message(message.into());
         ui.set_dialog(DIALOG_SCRIPT_EDITOR);
@@ -7533,7 +7793,7 @@ impl App {
         ui.set_script_input(false);
         ui.set_script_secret(false);
         ui.set_script_value(SharedString::new());
-        self.script_dialog = Some(ScriptAnswer::ConvertScripts);
+        self.win.script_dialog = Some(ScriptAnswer::ConvertScripts);
         ui.set_dialog(DIALOG_SCRIPT);
     }
 
@@ -7556,7 +7816,7 @@ impl App {
                 match read_script(&out_path) {
                     Ok(source) => {
                         ui.set_se_text(source.into());
-                        self.script_file = Some(out_path.clone());
+                        self.win.script_file = Some(out_path.clone());
                         let name = file_name(&out_path);
                         let msg = if file.todos.is_empty() {
                             tr!("Converted {}.", out_path.display())
@@ -7583,7 +7843,7 @@ impl App {
     /// Script > Start Recording / Stop Recording: the stopped recording is
     /// saved as a script file.
     fn toggle_recording(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active) else {
+        let Some(tab) = self.win.tabs.get_mut(self.win.active) else {
             return;
         };
         let Some(recorder) = tab.recorder.take() else {
@@ -7610,7 +7870,7 @@ impl App {
     /// the way Global Options says, or the user is asked (files dropped
     /// together are asked about once).
     fn dropped_file(&mut self, path: &Path, ui: &MainWindow) {
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.state == State::Connected) else {
+        let Some(tab) = self.win.tabs.get_mut(self.win.active).filter(|t| t.state == State::Connected) else {
             return self.notify(tr!("Drop files on a connected session to upload them."));
         };
         if let Some(files) = tab.files.as_mut() {
@@ -7628,13 +7888,13 @@ impl App {
             return self.notify(format!("{} is not a file.", path.display()));
         }
         let ssh = tab.target.protocol == Protocol::Ssh2;
-        self.dropped.push(path.to_path_buf());
-        match self.options.drop_protocol.clone().as_str() {
+        self.win.dropped.push(path.to_path_buf());
+        match self.shared.options.drop_protocol.clone().as_str() {
             "" => {}
             "sftp" | "scp" if !ssh => {}
             how => return self.send_dropped(how),
         }
-        let names: Vec<String> = self.dropped.iter().map(|p| file_name(p)).collect();
+        let names: Vec<String> = self.win.dropped.iter().map(|p| file_name(p)).collect();
         ui.set_drop_message(tr!("Send {} with:", names.join(", ")).into());
         ui.set_drop_sftp(ssh);
         ui.set_drop_always(false);
@@ -7644,7 +7904,7 @@ impl App {
     /// Send the dropped files by `how` (a DROP_PROTOCOLS name). Only SFTP and
     /// SCP take several at once; the others send the first.
     fn send_dropped(&mut self, how: &str) {
-        let files = std::mem::take(&mut self.dropped);
+        let files = std::mem::take(&mut self.win.dropped);
         let Some(first) = files.first().cloned() else { return };
         if how == "sftp" {
             return self.sftp_put(&files);
@@ -7660,7 +7920,7 @@ impl App {
             "ascii" => self.send_ascii_file(Some(first)),
             "binary" => self.send_binary_file(Some(first)),
             _ => {
-                if let Some(tab) = self.tabs.get_mut(self.active) {
+                if let Some(tab) = self.win.tabs.get_mut(self.win.active) {
                     tab.status = tr!("Run rz on the host to receive {}.", first.display());
                     tab.upload = Some(first);
                     tab.dirty = true;
@@ -7671,7 +7931,7 @@ impl App {
 
     /// Upload files over SCP on the active SSH2 tab's connection.
     fn scp_send(&mut self, files: Option<Vec<PathBuf>>) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
+        let Some(tab) = self.win.tabs.get(self.win.active) else { return };
         let shared = tab.link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
         let (Some(shared), Protocol::Ssh2) = (shared, tab.target.protocol) else {
             return self.notify(tr!("SCP requires a connected SSH2 session."));
@@ -7688,7 +7948,7 @@ impl App {
         };
         let remote = tab.terminal.cwd.clone().unwrap_or_else(|| ".".into());
         let job = crate::scp::Job::Upload { files, remote, recursive: false };
-        if let Some(tab) = self.tabs.get_mut(self.active) {
+        if let Some(tab) = self.win.tabs.get_mut(self.win.active) {
             tab.status = tr!("SCP: sending...");
             tab.scp = Some(crate::scp::run_shared(shared, job));
             tab.dirty = true;
@@ -7697,7 +7957,7 @@ impl App {
 
     /// Download `remote` over SCP into the active tab's download folder.
     fn scp_receive(&mut self, remote: String) {
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let Some(tab) = self.win.tabs.get_mut(self.win.active) else { return };
         let shared = tab.link.as_ref().and_then(|l| l.upgrade()).filter(|s| !s.is_closed());
         let (Some(shared), Protocol::Ssh2) = (shared, tab.target.protocol) else {
             return self.notify(tr!("SCP requires a connected SSH2 session."));
@@ -7716,26 +7976,26 @@ impl App {
     /// open, else a new one on the same connection (the puts wait for it).
     fn sftp_put(&mut self, files: &[PathBuf]) {
         let files_list = files;
-        let Some(t) = self.tabs.get(self.active).map(|t| t.target.clone()) else { return };
+        let Some(t) = self.win.tabs.get(self.win.active).map(|t| t.target.clone()) else { return };
         let puts: String = files.iter().map(|f| format!("put \"{}\"\r", f.display())).collect();
-        let open = self.tabs.iter().position(|o| {
+        let open = self.win.tabs.iter().position(|o| {
             o.target.sftp && o.state == State::Connected && (&o.target.host, o.target.port, &o.target.user) == (&t.host, t.port, &t.user)
         });
         match open {
             Some(i) => {
-                match self.tabs[i].files.as_mut() {
+                match self.win.tabs[i].files.as_mut() {
                     Some(files) => {
                         if let Err(e) = files.upload(files_list) {
                             self.notify(e);
                         }
                     }
-                    None => self.tabs[i].send(puts.into_bytes()),
+                    None => self.win.tabs[i].send(puts.into_bytes()),
                 }
                 self.select(i);
             }
             None => {
-                self.tab_action(self.active, "sftp");
-                if let Some(tab) = self.tabs.last_mut().filter(|t| t.target.sftp) {
+                self.tab_action(self.win.active, "sftp");
+                if let Some(tab) = self.win.tabs.last_mut().filter(|t| t.target.sftp) {
                     tab.on_connect = puts.into_bytes();
                 }
             }
@@ -7764,7 +8024,7 @@ impl App {
         if file.is_none() && (send || how == "xmodem") {
             return;
         }
-        let result = match self.tabs.get_mut(self.active) {
+        let result = match self.win.tabs.get_mut(self.win.active) {
             Some(tab) => tab.start_transfer(how, send, file),
             None => Err("no session is open".into()),
         };
@@ -7775,7 +8035,7 @@ impl App {
 
     /// Transfer > Zmodem Upload: choose a file to send when the host runs `rz`.
     fn zmodem_upload(&mut self) {
-        let Some(tab) = self.tabs.get_mut(self.active).filter(|t| t.state == State::Connected) else {
+        let Some(tab) = self.win.tabs.get_mut(self.win.active).filter(|t| t.state == State::Connected) else {
             self.notify(tr!("Zmodem Upload: no connected session."));
             return;
         };
@@ -7790,15 +8050,15 @@ impl App {
 
     fn commands(&mut self, list: Commands) -> &mut Vec<config::BarButton> {
         match list {
-            Commands::Bar => &mut self.options.buttons,
-            Commands::Manager => &mut self.options.commands,
+            Commands::Bar => &mut self.shared.options.buttons,
+            Commands::Manager => &mut self.shared.options.commands,
         }
     }
 
     /// The named Button Bars: kept ones and the ones buttons are on, A to Z.
     fn bar_names(&self) -> Vec<String> {
-        let buttons = self.options.buttons.iter().map(|b| &b.bar);
-        let mut names: Vec<String> = self.options.button_bars.iter().chain(buttons).filter(|b| !b.is_empty()).cloned().collect();
+        let buttons = self.shared.options.buttons.iter().map(|b| &b.bar);
+        let mut names: Vec<String> = self.shared.options.button_bars.iter().chain(buttons).filter(|b| !b.is_empty()).cloned().collect();
         names.sort_by_key(|b| b.to_lowercase());
         names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         names
@@ -7807,13 +8067,13 @@ impl App {
     /// Show `bar` (empty: the default) on the Button Bar for the active tab,
     /// and keep it as that tab's saved session's bar; with no tab, until one opens.
     fn pick_bar(&mut self, bar: String) {
-        self.shown_bar = None;
-        let Some(tab) = self.tabs.get_mut(self.active) else {
-            self.idle_bar = bar;
+        self.win.shown_bar = None;
+        let Some(tab) = self.win.tabs.get_mut(self.win.active) else {
+            self.win.idle_bar = bar;
             return;
         };
         tab.button_bar = bar.clone();
-        if let Some(session) = tab.session.as_ref().and_then(|path| self.store.sessions.iter_mut().find(|s| s.path() == *path)) {
+        if let Some(session) = tab.session.as_ref().and_then(|path| self.shared.store.sessions.iter_mut().find(|s| s.path() == *path)) {
             session.button_bar = bar;
             self.save_store();
         }
@@ -7822,18 +8082,19 @@ impl App {
     /// Rename the Button Bar `old` to `new`, or delete it when `new` is empty,
     /// in the options, the saved sessions and the open tabs.
     fn move_bar(&mut self, old: &str, new: &str) {
-        config::move_bar(&mut self.options, &mut self.store, old, new);
-        for bar in self.tabs.iter_mut().map(|t| &mut t.button_bar).chain([&mut self.idle_bar]).filter(|b| b.eq_ignore_ascii_case(old)) {
+        config::move_bar(&mut self.shared.options, &mut self.shared.store, old, new);
+        for bar in self.win.tabs.iter_mut().map(|t| &mut t.button_bar).chain([&mut self.win.idle_bar]).filter(|b| b.eq_ignore_ascii_case(old)) {
             *bar = new.to_string();
         }
-        self.shown_bar = None;
+        self.win.shown_bar = None;
         self.save_options();
         self.save_store();
     }
 
     fn show_buttons(&self, ui: &MainWindow) {
-        let bar = self.shown_bar.clone().unwrap_or_default();
+        let bar = self.win.shown_bar.clone().unwrap_or_default();
         let buttons: Vec<BarRow> = self
+            .shared
             .options
             .buttons
             .iter()
@@ -7854,7 +8115,7 @@ impl App {
         let names = self.bar_names();
         ui.set_bar_choices(ModelRc::new(VecModel::from(std::iter::once("Default".to_string()).chain(names).map(SharedString::from).collect::<Vec<_>>())));
         ui.set_bar_name(bar.into());
-        let rows: Vec<CommandRow> = command_rows(&self.options.commands, &self.collapsed_commands, &self.command_filter)
+        let rows: Vec<CommandRow> = command_rows(&self.shared.options.commands, &self.win.collapsed_commands, &self.win.command_filter)
             .into_iter()
             .map(|r| CommandRow {
                 label: r.label.into(),
@@ -7870,8 +8131,8 @@ impl App {
 
     /// Command Manager: open or close a folder.
     fn toggle_command_folder(&mut self, folder: &str, ui: &MainWindow) {
-        if !self.collapsed_commands.remove(folder) {
-            self.collapsed_commands.insert(folder.to_string());
+        if !self.win.collapsed_commands.remove(folder) {
+            self.win.collapsed_commands.insert(folder.to_string());
         }
         // The selected command may now be hidden; the toolbar must not act on it.
         ui.set_command_selected(-1);
@@ -7889,13 +8150,13 @@ impl App {
     fn bar_button_edit(&mut self, list: Commands, index: i32, ui: &MainWindow) {
         let index = usize::try_from(index).ok().filter(|i| *i < self.commands(list).len());
         let button = index.map(|i| self.commands(list)[i].clone()).unwrap_or_default();
-        self.editing_button = Some((list, index));
+        self.win.editing_button = Some((list, index));
         ui.set_bb_title(if list == Commands::Bar { tr!("Button Bar Button") } else { tr!("Command") }.into());
         ui.set_bb_show_folder(list == Commands::Manager);
         ui.set_bb_kind(input::ActionKind::ALL.iter().position(|k| *k == button.kind).unwrap_or(0) as i32);
         ui.set_bb_color(TAB_COLORS.iter().position(|(n, _)| *n == button.color).map_or(0, |i| i as i32 + 1));
         // A new button goes on the bar on show.
-        let bar = if index.is_none() { self.shown_bar.clone().unwrap_or_default() } else { button.bar.clone() };
+        let bar = if index.is_none() { self.win.shown_bar.clone().unwrap_or_default() } else { button.bar.clone() };
         ui.set_bb_bar(bar.into());
         ui.set_bb_label(button.label.into());
         ui.set_bb_text(button.text.into());
@@ -7905,7 +8166,7 @@ impl App {
     }
 
     fn bar_button_ok(&mut self, ui: &MainWindow) {
-        let Some((list, index)) = self.editing_button else {
+        let Some((list, index)) = self.win.editing_button else {
             return;
         };
         let folder = if list == Commands::Manager { ui.get_bb_folder().trim().to_string() } else { String::new() };
@@ -7934,9 +8195,9 @@ impl App {
             Some(i) => self.commands(list)[i] = button,
             None => self.commands(list).push(button),
         }
-        self.editing_button = None;
+        self.win.editing_button = None;
         if list == Commands::Bar {
-            self.options.show_button_bar = true;
+            self.shared.options.show_button_bar = true;
             ui.set_show_button_bar(true);
         }
         self.save_options();
@@ -7947,7 +8208,7 @@ impl App {
 
     /// A dragged Button Bar button takes the place of another; saved when it is dropped.
     fn bar_button_move(&mut self, from: usize, to: usize, ui: &MainWindow) {
-        if config::move_button(&mut self.options.buttons, from, to) {
+        if config::move_button(&mut self.shared.options.buttons, from, to) {
             self.show_buttons(ui);
         }
     }
@@ -7976,20 +8237,20 @@ impl App {
         ui.set_language_west(names(&west));
         ui.set_language_north(names(&north));
         ui.set_language_east(names(&east));
-        let current = language_codes().iter().position(|c| *c == self.options.language).unwrap_or(0);
+        let current = language_codes().iter().position(|c| *c == self.shared.options.language).unwrap_or(0);
         ui.set_language_current(current as i32);
     }
 
     /// Language menu entry `index` (see `show_languages`).
     fn pick_language(&mut self, index: usize, ui: &MainWindow) {
         let code = language_codes().get(index).copied().unwrap_or("");
-        self.options.language = code.to_string();
+        self.shared.options.language = code.to_string();
         crate::lang::apply(code);
         self.save_options();
         self.show_languages(ui);
         // Texts drawn or set from Rust only change when shown again.
         self.draw_dock_labels(ui);
-        if self.tabs.is_empty() {
+        if self.win.tabs.is_empty() {
             ui.set_status_text(tr!("Ready").into());
         }
     }
@@ -7998,18 +8259,18 @@ impl App {
 
     fn show_keyword_lists(&self, ui: &MainWindow) {
         let editor = ui.global::<crate::KeywordEditor>();
-        let names: Vec<SharedString> = self.kw_lists.iter().map(|l| if l.name.is_empty() { "Default".into() } else { l.name.as_str().into() }).collect();
+        let names: Vec<SharedString> = self.win.kw_lists.iter().map(|l| if l.name.is_empty() { "Default".into() } else { l.name.as_str().into() }).collect();
         editor.set_lists(ModelRc::new(VecModel::from(names)));
-        editor.set_list(self.kw_list as i32);
+        editor.set_list(self.win.kw_list as i32);
         // The named colours, then Custom with the picked keyword's own colour.
-        let picked = self.kw_row.and_then(|i| self.kw_lists[self.kw_list].rows.get(i)).and_then(|r| r.custom);
+        let picked = self.win.kw_row.and_then(|i| self.win.kw_lists[self.win.kw_list].rows.get(i)).and_then(|r| r.custom);
         let mut colours = render::keyword_colours();
         colours.push((tr!("Custom"), picked.unwrap_or(CUSTOM_KEYWORD_COLOUR)));
         let dot = |[r, g, b]: [u8; 3]| slint::Color::from_rgb_u8(r, g, b);
         editor.set_colours(ModelRc::new(VecModel::from(colours.iter().map(|(n, _)| SharedString::from(n.as_str())).collect::<Vec<_>>())));
         editor.set_colour_dots(ModelRc::new(VecModel::from(colours.iter().map(|(_, c)| dot(*c)).collect::<Vec<_>>())));
         editor.set_custom_rgb(dot(picked.unwrap_or(CUSTOM_KEYWORD_COLOUR)));
-        let rows: Vec<crate::KeywordRowView> = self.kw_lists[self.kw_list]
+        let rows: Vec<crate::KeywordRowView> = self.win.kw_lists[self.win.kw_list]
             .rows
             .iter()
             .map(|r| {
@@ -8027,21 +8288,21 @@ impl App {
             })
             .collect();
         editor.set_rows(ModelRc::new(VecModel::from(rows)));
-        editor.set_row(self.kw_row.map_or(-1, |i| i as i32));
+        editor.set_row(self.win.kw_row.map_or(-1, |i| i as i32));
     }
 
     fn kw_pick_list(&mut self, index: usize, ui: &MainWindow) {
-        self.kw_list = index.min(self.kw_lists.len() - 1);
+        self.win.kw_list = index.min(self.win.kw_lists.len() - 1);
         let editor = ui.global::<crate::KeywordEditor>();
-        editor.set_list_name(self.kw_lists[self.kw_list].name.as_str().into());
+        editor.set_list_name(self.win.kw_lists[self.win.kw_list].name.as_str().into());
         editor.set_list_error(SharedString::new());
         self.kw_pick_row(None, ui);
     }
 
     /// Select a keyword and fill the fields under the table with it.
     fn kw_pick_row(&mut self, index: Option<usize>, ui: &MainWindow) {
-        self.kw_row = index.filter(|i| *i < self.kw_lists[self.kw_list].rows.len());
-        let row = self.kw_row.map(|i| self.kw_lists[self.kw_list].rows[i].clone()).unwrap_or_default();
+        self.win.kw_row = index.filter(|i| *i < self.win.kw_lists[self.win.kw_list].rows.len());
+        let row = self.win.kw_row.map(|i| self.win.kw_lists[self.win.kw_list].rows[i].clone()).unwrap_or_default();
         let editor = ui.global::<crate::KeywordEditor>();
         editor.set_pattern(row.pattern.into());
         editor.set_regex(row.regex);
@@ -8056,7 +8317,7 @@ impl App {
 
     fn kw_edit_row(&mut self, ui: &MainWindow) {
         let editor = ui.global::<crate::KeywordEditor>();
-        let Some(row) = self.kw_row.and_then(|i| self.kw_lists[self.kw_list].rows.get_mut(i)) else {
+        let Some(row) = self.win.kw_row.and_then(|i| self.win.kw_lists[self.win.kw_list].rows.get_mut(i)) else {
             return;
         };
         let colour = editor.get_colour().max(0) as usize;
@@ -8085,44 +8346,44 @@ impl App {
 
     /// Add: with no keyword picked, the one typed into the fields; else a new empty one.
     fn kw_add_row(&mut self, ui: &MainWindow) {
-        let typed = self.kw_row.is_none();
-        let rows = &mut self.kw_lists[self.kw_list].rows;
+        let typed = self.win.kw_row.is_none();
+        let rows = &mut self.win.kw_lists[self.win.kw_list].rows;
         rows.push(render::KeywordRow::default());
         let last = rows.len() - 1;
         if typed {
-            self.kw_row = Some(last);
+            self.win.kw_row = Some(last);
             self.kw_edit_row(ui);
         }
         self.kw_pick_row(Some(last), ui);
     }
 
     fn kw_remove_row(&mut self, ui: &MainWindow) {
-        if let Some(i) = self.kw_row {
-            self.kw_lists[self.kw_list].rows.remove(i);
+        if let Some(i) = self.win.kw_row {
+            self.win.kw_lists[self.win.kw_list].rows.remove(i);
             self.kw_pick_row(None, ui);
         }
     }
 
     fn kw_new_list(&mut self, ui: &MainWindow) {
-        let taken = |name: &str| self.kw_lists.iter().any(|l| l.name.eq_ignore_ascii_case(name));
+        let taken = |name: &str| self.win.kw_lists.iter().any(|l| l.name.eq_ignore_ascii_case(name));
         let name = (1..).map(|n| if n == 1 { tr!("New list") } else { tr!("New list {}", n) }).find(|n| !taken(n)).unwrap_or_default();
-        self.kw_lists.push(render::KeywordList { name, was: None, rows: Vec::new() });
-        self.kw_pick_list(self.kw_lists.len() - 1, ui);
+        self.win.kw_lists.push(render::KeywordList { name, was: None, rows: Vec::new() });
+        self.kw_pick_list(self.win.kw_lists.len() - 1, ui);
     }
 
     /// Rename the list on show as the name is typed; a name in use is kept back with a note.
     fn kw_rename_list(&mut self, name: &str, ui: &MainWindow) {
         let name = name.trim();
-        let error = if self.kw_list == 0 {
+        let error = if self.win.kw_list == 0 {
             return;
         } else if name.is_empty() {
             "A list needs a name.".to_string()
         } else if name.eq_ignore_ascii_case("default")
-            || self.kw_lists.iter().enumerate().any(|(i, l)| i != self.kw_list && l.name.eq_ignore_ascii_case(name))
+            || self.win.kw_lists.iter().enumerate().any(|(i, l)| i != self.win.kw_list && l.name.eq_ignore_ascii_case(name))
         {
             format!("\"{name}\" is already a list.")
         } else {
-            self.kw_lists[self.kw_list].name = name.to_string();
+            self.win.kw_lists[self.win.kw_list].name = name.to_string();
             String::new()
         };
         ui.global::<crate::KeywordEditor>().set_list_error(error.into());
@@ -8130,8 +8391,8 @@ impl App {
     }
 
     fn kw_delete_list(&mut self, ui: &MainWindow) {
-        if self.kw_list > 0 {
-            self.kw_lists.remove(self.kw_list);
+        if self.win.kw_list > 0 {
+            self.win.kw_lists.remove(self.win.kw_list);
             self.kw_pick_list(0, ui);
         }
     }
@@ -8141,17 +8402,17 @@ impl App {
     fn follow_keyword_lists(&mut self, before: &[String]) {
         let mut moved = false;
         for old in before {
-            let new = self.kw_lists.iter().find(|l| l.was.as_deref() == Some(old)).map_or("", |l| l.name.as_str());
+            let new = self.win.kw_lists.iter().find(|l| l.was.as_deref() == Some(old)).map_or("", |l| l.name.as_str());
             if new == old {
                 continue;
             }
-            let sessions = self.store.sessions.iter_mut().chain([&mut self.store.default_session]).map(|s| &mut s.keyword_set);
-            for set in sessions.chain(self.tabs.iter_mut().map(|t| &mut t.keyword_set)).filter(|s| *s == old) {
+            let sessions = self.shared.store.sessions.iter_mut().chain([&mut self.shared.store.default_session]).map(|s| &mut s.keyword_set);
+            for set in sessions.chain(self.win.tabs.iter_mut().map(|t| &mut t.keyword_set)).filter(|s| *s == old) {
                 *set = new.to_string();
                 moved = true;
             }
         }
-        for list in &mut self.kw_lists {
+        for list in &mut self.win.kw_lists {
             list.was = Some(list.name.clone());
         }
         if moved {
@@ -8171,7 +8432,7 @@ impl App {
                 fonts.push(render::font_file_name(Path::new(path)).unwrap_or_else(|_| path.to_string()).into());
                 fonts.len() - 1
             }
-            None => fonts.iter().position(|f| f.eq_ignore_ascii_case(&self.options.font)).unwrap_or(0),
+            None => fonts.iter().position(|f| f.eq_ignore_ascii_case(&self.shared.options.font)).unwrap_or(0),
         };
         ui.set_go_font_file(file.unwrap_or_default().into());
         ui.set_font_names(ModelRc::new(VecModel::from(fonts)));
@@ -8179,15 +8440,15 @@ impl App {
     }
 
     fn show_global_options(&mut self, ui: &MainWindow) {
-        ui.set_go_font_size(self.options.font_points.to_string().into());
-        ui.set_go_scrollback(self.options.scrollback.to_string().into());
-        ui.set_go_keepalive(self.options.keepalive_secs.to_string().into());
-        self.show_fonts(ui, Some(self.options.font.as_str()).filter(|f| Path::new(f).is_absolute()));
-        ui.set_go_copy_on_select(self.options.copy_on_select);
-        ui.set_go_word_delimiters(self.options.word_delimiters.clone().into());
-        ui.set_go_download(self.options.download_folder.clone().into());
+        ui.set_go_font_size(self.shared.options.font_points.to_string().into());
+        ui.set_go_scrollback(self.shared.options.scrollback.to_string().into());
+        ui.set_go_keepalive(self.shared.options.keepalive_secs.to_string().into());
+        self.show_fonts(ui, Some(self.shared.options.font.as_str()).filter(|f| Path::new(f).is_absolute()));
+        ui.set_go_copy_on_select(self.shared.options.copy_on_select);
+        ui.set_go_word_delimiters(self.shared.options.word_delimiters.clone().into());
+        ui.set_go_download(self.shared.options.download_folder.clone().into());
         ui.set_go_config_dir(config::chosen_dir().into());
-        ui.set_go_python(self.options.python.clone().into());
+        ui.set_go_python(self.shared.options.python.clone().into());
         let remote = crate::gitsync::remote().unwrap_or_default();
         ui.set_go_git_url(remote.url.into());
         ui.set_go_git_user(remote.user.into());
@@ -8195,46 +8456,47 @@ impl App {
         ui.set_go_git_token(SharedString::new());
         ui.set_go_git_token_saved(matches!(config::git_token(), Ok(Some(_))));
         ui.set_go_git_missing(cfg!(windows) && !crate::gitsync::git_installed());
-        if self.git_download.is_none() {
+        if self.shared.git_download.is_none() {
             ui.set_go_git_status(SharedString::new());
         }
-        ui.set_go_printer(self.options.print_printer.clone().into());
+        ui.set_go_printer(self.shared.options.print_printer.clone().into());
         let number = |n: u32| if n == 0 { SharedString::new() } else { n.to_string().into() };
-        ui.set_go_print_font(number(self.options.print_font_size));
-        ui.set_go_print_margin(number(self.options.print_margin_mm));
-        ui.set_go_tftp(self.options.tftp_server);
-        ui.set_go_tftp_allow(self.options.tftp_allow.clone().into());
-        ui.set_go_drop(DROP_PROTOCOLS.iter().position(|p| *p == self.options.drop_protocol).unwrap_or(0) as i32);
-        ui.set_go_paste_on_right(self.options.paste_on_right_click);
-        ui.set_go_paste_on_middle(self.options.paste_on_middle_click);
-        ui.set_go_host_clipboard(self.options.host_clipboard);
-        ui.set_go_confirm_paste(self.options.confirm_multiline_paste);
+        ui.set_go_print_font(number(self.shared.options.print_font_size));
+        ui.set_go_print_margin(number(self.shared.options.print_margin_mm));
+        ui.set_go_tftp(self.shared.options.tftp_server);
+        ui.set_go_tftp_allow(self.shared.options.tftp_allow.clone().into());
+        ui.set_go_drop(DROP_PROTOCOLS.iter().position(|p| *p == self.shared.options.drop_protocol).unwrap_or(0) as i32);
+        ui.set_go_paste_on_right(self.shared.options.paste_on_right_click);
+        ui.set_go_paste_on_middle(self.shared.options.paste_on_middle_click);
+        ui.set_go_host_clipboard(self.shared.options.host_clipboard);
+        ui.set_go_confirm_paste(self.shared.options.confirm_multiline_paste);
         let ms = |n: u32| if n == 0 { SharedString::new() } else { n.to_string().into() };
-        ui.set_go_char_delay(ms(self.options.send_char_delay_ms));
-        ui.set_go_line_delay(ms(self.options.send_line_delay_ms));
-        ui.set_go_wait_prompt(self.options.send_wait_prompt.clone().into());
-        ui.set_go_web_search(self.options.web_search.clone().into());
-        ui.set_go_auto_reconnect(self.options.auto_reconnect);
-        ui.set_go_legacy(self.options.legacy_algorithms);
-        ui.set_go_accept_new_keys(self.options.accept_new_host_keys);
-        ui.set_go_remember_secrets(self.options.remember_secrets);
-        ui.set_go_reopen(self.options.reopen_sessions);
-        ui.set_go_server_load(self.options.server_load);
-        ui.set_go_menubar(self.options.show_menubar);
-        ui.set_go_connect_bar(self.options.show_connect_bar);
-        ui.set_go_confirm_disconnect(self.options.confirm_disconnect);
-        ui.set_go_check_updates(self.options.check_updates);
-        ui.set_go_recent_count(self.options.recent_count.to_string().into());
-        ui.set_go_warn_count(self.options.warn_connect_count.to_string().into());
-        ui.set_go_global_key(self.options.global_key.clone().into());
-        ui.set_go_cursor(config::Cursor::ALL.iter().position(|c| *c == self.options.cursor).unwrap_or(0) as i32);
-        ui.set_go_bell(config::Bell::ALL.iter().position(|b| *b == self.options.bell).unwrap_or(0) as i32);
-        ui.set_go_theme(self.options.theme.index());
-        ui.set_go_ui_font_size(self.options.ui_font_size.to_string().into());
-        self.kw_lists = render::keyword_lists(&self.options.keywords);
+        ui.set_go_char_delay(ms(self.shared.options.send_char_delay_ms));
+        ui.set_go_line_delay(ms(self.shared.options.send_line_delay_ms));
+        ui.set_go_wait_prompt(self.shared.options.send_wait_prompt.clone().into());
+        ui.set_go_web_search(self.shared.options.web_search.clone().into());
+        ui.set_go_auto_reconnect(self.shared.options.auto_reconnect);
+        ui.set_go_legacy(self.shared.options.legacy_algorithms);
+        ui.set_go_accept_new_keys(self.shared.options.accept_new_host_keys);
+        ui.set_go_remember_secrets(self.shared.options.remember_secrets);
+        ui.set_go_reopen(self.shared.options.reopen_sessions);
+        ui.set_go_server_load(self.shared.options.server_load);
+        ui.set_go_menubar(self.shared.options.show_menubar);
+        ui.set_go_connect_bar(self.shared.options.show_connect_bar);
+        ui.set_go_confirm_disconnect(self.shared.options.confirm_disconnect);
+        ui.set_go_check_updates(self.shared.options.check_updates);
+        ui.set_go_recent_count(self.shared.options.recent_count.to_string().into());
+        ui.set_go_warn_count(self.shared.options.warn_connect_count.to_string().into());
+        ui.set_go_global_key(self.shared.options.global_key.clone().into());
+        ui.set_go_cursor(config::Cursor::ALL.iter().position(|c| *c == self.shared.options.cursor).unwrap_or(0) as i32);
+        ui.set_go_bell(config::Bell::ALL.iter().position(|b| *b == self.shared.options.bell).unwrap_or(0) as i32);
+        ui.set_go_tab_double_click(TabDoubleClick::ALL.iter().position(|a| *a == self.shared.options.tab_double_click).unwrap_or(0) as i32);
+        ui.set_go_theme(self.shared.options.theme.index());
+        ui.set_go_ui_font_size(self.shared.options.ui_font_size.to_string().into());
+        self.win.kw_lists = render::keyword_lists(&self.shared.options.keywords);
         self.kw_pick_list(0, ui);
-        ui.set_go_key_map(self.options.key_map.join("\n").into());
-        ui.set_go_scheme(schemes().iter().position(|s| s.name == self.options.scheme).unwrap_or(0) as i32);
+        ui.set_go_key_map(self.shared.options.key_map.join("\n").into());
+        ui.set_go_scheme(schemes().iter().position(|s| s.name == self.shared.options.scheme).unwrap_or(0) as i32);
         ui.set_go_error(SharedString::new());
         ui.set_dialog(DIALOG_GLOBAL_OPTIONS);
     }
@@ -8292,91 +8554,94 @@ impl App {
         }
         let key_lines: Vec<String> = ui.get_go_key_map().lines().map(String::from).collect();
         match input::parse_key_map(&key_lines) {
-            Ok(map) => self.key_map = map,
+            Ok(map) => self.win.key_map = map,
             Err(e) => return ui.set_go_error(format!("Keyboard: {e}").into()),
         }
-        let tftp_changed = self.options.tftp_server != ui.get_go_tftp()
-            || self.options.download_folder != download_folder
-            || self.options.tftp_allow != tftp_allow;
-        self.options.tftp_allow = tftp_allow;
-        self.options.tftp_server = ui.get_go_tftp();
-        self.options.print_printer = ui.get_go_printer().trim().to_string();
-        self.options.print_font_size = print_font;
-        self.options.print_margin_mm = print_margin;
-        self.options.drop_protocol = DROP_PROTOCOLS.get(ui.get_go_drop().max(0) as usize).unwrap_or(&"").to_string();
-        self.options.download_folder = download_folder;
-        self.options.python = ui.get_go_python().trim().to_string();
+        let tftp_changed = self.shared.options.tftp_server != ui.get_go_tftp()
+            || self.shared.options.download_folder != download_folder
+            || self.shared.options.tftp_allow != tftp_allow;
+        self.shared.options.tftp_allow = tftp_allow;
+        self.shared.options.tftp_server = ui.get_go_tftp();
+        self.shared.options.print_printer = ui.get_go_printer().trim().to_string();
+        self.shared.options.print_font_size = print_font;
+        self.shared.options.print_margin_mm = print_margin;
+        self.shared.options.drop_protocol = DROP_PROTOCOLS.get(ui.get_go_drop().max(0) as usize).unwrap_or(&"").to_string();
+        self.shared.options.download_folder = download_folder;
+        self.shared.options.python = ui.get_go_python().trim().to_string();
         if tftp_changed {
             self.apply_tftp();
         }
-        self.options.key_map = key_lines.into_iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-        self.options.keepalive_secs = keepalive;
+        self.shared.options.key_map = key_lines.into_iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+        self.shared.options.keepalive_secs = keepalive;
         ssh::KEEPALIVE_SECS.store(keepalive, std::sync::atomic::Ordering::Relaxed);
-        self.options.copy_on_select = ui.get_go_copy_on_select();
-        self.options.paste_on_right_click = ui.get_go_paste_on_right();
-        self.options.paste_on_middle_click = ui.get_go_paste_on_middle();
-        self.options.host_clipboard = ui.get_go_host_clipboard();
-        self.options.confirm_multiline_paste = ui.get_go_confirm_paste();
-        self.options.send_char_delay_ms = ui.get_go_char_delay().trim().parse().unwrap_or(0).min(10_000);
-        self.options.send_line_delay_ms = ui.get_go_line_delay().trim().parse().unwrap_or(0).min(60_000);
-        self.options.send_wait_prompt = ui.get_go_wait_prompt().to_string();
-        self.options.web_search = match ui.get_go_web_search().trim() {
+        self.shared.options.copy_on_select = ui.get_go_copy_on_select();
+        self.shared.options.paste_on_right_click = ui.get_go_paste_on_right();
+        self.shared.options.paste_on_middle_click = ui.get_go_paste_on_middle();
+        self.shared.options.host_clipboard = ui.get_go_host_clipboard();
+        self.shared.options.confirm_multiline_paste = ui.get_go_confirm_paste();
+        self.shared.options.send_char_delay_ms = ui.get_go_char_delay().trim().parse().unwrap_or(0).min(10_000);
+        self.shared.options.send_line_delay_ms = ui.get_go_line_delay().trim().parse().unwrap_or(0).min(60_000);
+        self.shared.options.send_wait_prompt = ui.get_go_wait_prompt().to_string();
+        self.shared.options.web_search = match ui.get_go_web_search().trim() {
             "" => config::Options::default().web_search,
             url => url.to_string(),
         };
-        self.options.auto_reconnect = ui.get_go_auto_reconnect();
-        self.options.legacy_algorithms = ui.get_go_legacy();
-        ssh::LEGACY_EVERYWHERE.store(self.options.legacy_algorithms, std::sync::atomic::Ordering::Relaxed);
-        self.options.accept_new_host_keys = ui.get_go_accept_new_keys();
-        ssh::ACCEPT_NEW_HOST_KEYS.store(self.options.accept_new_host_keys, std::sync::atomic::Ordering::Relaxed);
-        self.options.remember_secrets = ui.get_go_remember_secrets();
-        if !self.options.remember_secrets {
-            self.secrets.clear();
-            for tab in &mut self.tabs {
+        self.shared.options.auto_reconnect = ui.get_go_auto_reconnect();
+        self.shared.options.legacy_algorithms = ui.get_go_legacy();
+        ssh::LEGACY_EVERYWHERE.store(self.shared.options.legacy_algorithms, std::sync::atomic::Ordering::Relaxed);
+        self.shared.options.accept_new_host_keys = ui.get_go_accept_new_keys();
+        ssh::ACCEPT_NEW_HOST_KEYS.store(self.shared.options.accept_new_host_keys, std::sync::atomic::Ordering::Relaxed);
+        self.shared.options.remember_secrets = ui.get_go_remember_secrets();
+        if !self.shared.options.remember_secrets {
+            self.shared.secrets.clear();
+            for tab in &mut self.win.tabs {
                 (tab.target.cached_password, tab.target.cached_passphrase) = (None, None);
             }
         }
-        self.options.reopen_sessions = ui.get_go_reopen();
-        self.options.server_load = ui.get_go_server_load();
-        self.options.show_menubar = ui.get_go_menubar();
-        self.options.show_connect_bar = ui.get_go_connect_bar();
-        self.options.confirm_disconnect = ui.get_go_confirm_disconnect();
-        self.options.check_updates = ui.get_go_check_updates();
-        self.options.recent_count = recent_count;
-        self.options.warn_connect_count = warn_count;
-        self.options.global_key = global_key;
-        ui.set_show_menubar(self.options.show_menubar);
-        ui.set_show_connect_bar(self.options.show_connect_bar);
-        self.options.cursor = config::Cursor::ALL.get(ui.get_go_cursor().max(0) as usize).copied().unwrap_or_default();
-        self.options.bell = config::Bell::ALL.get(ui.get_go_bell().max(0) as usize).copied().unwrap_or_default();
-        self.options.theme = config::UiTheme::ALL.get(ui.get_go_theme().max(0) as usize).copied().unwrap_or_default();
-        ui.set_theme_mode(self.options.theme.index());
-        apply_desktop_colours(ui, self.options.theme);
-        self.options.ui_font_size = ui_font_size;
-        ui.global::<crate::Theme>().set_ui_scale(self.options.ui_scale());
+        self.shared.options.reopen_sessions = ui.get_go_reopen();
+        self.shared.options.server_load = ui.get_go_server_load();
+        self.shared.options.show_menubar = ui.get_go_menubar();
+        self.shared.options.show_connect_bar = ui.get_go_connect_bar();
+        self.shared.options.confirm_disconnect = ui.get_go_confirm_disconnect();
+        self.shared.options.check_updates = ui.get_go_check_updates();
+        self.shared.options.recent_count = recent_count;
+        self.shared.options.warn_connect_count = warn_count;
+        self.shared.options.global_key = global_key;
+        ui.set_show_menubar(self.shared.options.show_menubar);
+        ui.set_show_connect_bar(self.shared.options.show_connect_bar);
+        self.shared.options.cursor = config::Cursor::ALL.get(ui.get_go_cursor().max(0) as usize).copied().unwrap_or_default();
+        self.shared.options.bell = config::Bell::ALL.get(ui.get_go_bell().max(0) as usize).copied().unwrap_or_default();
+        self.shared.options.tab_double_click = TabDoubleClick::ALL.get(ui.get_go_tab_double_click().max(0) as usize).copied().unwrap_or_default();
+        self.shared.options.theme = config::UiTheme::ALL.get(ui.get_go_theme().max(0) as usize).copied().unwrap_or_default();
+        ui.set_theme_mode(self.shared.options.theme.index());
+        apply_desktop_colours(ui, self.shared.options.theme);
+        self.shared.options.ui_font_size = ui_font_size;
+        ui.global::<crate::Theme>().set_ui_scale(self.shared.options.ui_scale());
         self.draw_dock_labels(ui);
-        self.options.word_delimiters = ui.get_go_word_delimiters().to_string();
-        for tab in &mut self.tabs {
-            tab.terminal.set_cursor_shape(cursor_shape(self.options.cursor));
-            tab.terminal.set_word_delimiters(&self.options.word_delimiters);
+        self.shared.options.word_delimiters = ui.get_go_word_delimiters().to_string();
+        for tab in &mut self.win.tabs {
+            tab.terminal.set_cursor_shape(cursor_shape(self.shared.options.cursor));
+            tab.terminal.set_word_delimiters(&self.shared.options.word_delimiters);
             tab.terminal.set_scrollback(scrollback);
-            tab.terminal.set_host_copy(self.options.host_clipboard);
-            tab.download_dir = config::download_dir(&self.options.download_folder);
-            tab.python = self.options.python.clone();
+            tab.terminal.set_host_copy(self.shared.options.host_clipboard);
+            tab.download_dir = config::download_dir(&self.shared.options.download_folder);
+            tab.python = self.shared.options.python.clone();
         }
-        ui.set_paste_on_right(self.options.paste_on_right_click);
+        ui.set_paste_on_right(self.shared.options.paste_on_right_click);
         let scheme = schemes().get(ui.get_go_scheme().max(0) as usize).copied().unwrap_or(&SCHEMES[0]);
         // A listed font by its name; the last entry is the font file, by its path.
         let font = render::available_fonts().get(ui.get_go_font().max(0) as usize).map_or_else(|| ui.get_go_font_file().to_string(), |f| f.to_string());
-        if !font.is_empty() && !font.eq_ignore_ascii_case(&self.options.font) {
-            self.renderer.set_font(&font);
-            self.options.font = font;
+        if !font.is_empty() && !font.eq_ignore_ascii_case(&self.shared.options.font) {
+            self.win.renderer.set_font(&font);
+            self.win.applied_font = font.clone();
+            self.shared.options.font = font;
         }
-        self.options.font_points = font_size;
-        self.options.scrollback = scrollback;
-        self.options.scheme = scheme.name.to_string();
-        let before = render::keyword_set_names(&self.options.keywords);
-        self.options.keywords = render::keyword_lines(&self.kw_lists);
+        self.win.applied_font_points = font_size;
+        self.shared.options.font_points = font_size;
+        self.shared.options.scrollback = scrollback;
+        self.shared.options.scheme = scheme.name.to_string();
+        let before = render::keyword_set_names(&self.shared.options.keywords);
+        self.shared.options.keywords = render::keyword_lines(&self.win.kw_lists);
         self.follow_keyword_lists(&before);
         self.apply_keywords();
         self.save_options();
@@ -8402,7 +8667,7 @@ impl App {
             restart = match config::choose_dir(&config_dir) {
                 Ok(copied) => {
                     let copied = if copied { tr!(" (your current settings were copied there)") } else { String::new() };
-                    let live = self.tabs.iter().filter(|t| t.state != State::Closed).count();
+                    let live = self.win.tabs.iter().filter(|t| t.state != State::Closed).count();
                     let closes = if live > 0 { tr!(" Connected sessions will be disconnected.") } else { String::new() };
                     Some(tr!("Settings now live in {}{}. Restart OpenCRT to use them?{}", shown, copied, closes))
                 }
@@ -8412,7 +8677,7 @@ impl App {
                 }
             };
         }
-        self.renderer.set_px((font_size * PX_PER_POINT * self.scale.max(0.5)).round());
+        self.win.renderer.set_px((font_size * PX_PER_POINT * self.win.scale.max(0.5)).round());
         self.follow_default_scheme(scheme);
         if let Some(error) = failed {
             // The dialog stays open so the address or key can be put right.
@@ -8429,7 +8694,7 @@ impl App {
     fn restart(&mut self) {
         match std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn()) {
             Ok(_) => {
-                let _ = slint::quit_event_loop();
+                self.shared.pending_exit = true;
             }
             Err(e) => self.notify(tr!("Cannot restart OpenCRT ({}); the new configuration folder is used from the next start.", e)),
         }
@@ -8868,7 +9133,7 @@ fn show_keygen(ui: &MainWindow) {
 }
 
 /// Open Quick Connect prefilled from `target`.
-fn show_quick_connect(ui: &MainWindow, target: &Target) {
+fn show_quick_connect(ui: &MainWindow, target: &Target, open_in_tab: bool) {
     let port = if target.port == 0 { target.protocol.default_port() } else { target.port };
     let ports = serial::available_ports();
     let serial_port = match target.serial_port.as_str() {
@@ -8888,6 +9153,7 @@ fn show_quick_connect(ui: &MainWindow, target: &Target) {
     ui.set_qc_line_stop(stop);
     ui.set_qc_line_flow(flow);
     ui.set_qc_raw_mode(RawMode::ALL.iter().position(|m| *m == target.raw_mode).unwrap_or(0) as i32);
+    ui.set_qc_open_in_tab(open_in_tab);
     ui.set_qc_error(SharedString::new());
     ui.set_serial_ports(ModelRc::new(VecModel::from(ports.into_iter().map(SharedString::from).collect::<Vec<_>>())));
     ui.set_dialog(DIALOG_QUICK_CONNECT);
@@ -9017,422 +9283,716 @@ fn set_window_theme(ui: &MainWindow, theme: config::UiTheme, changed: bool) -> b
         .is_some()
 }
 
-pub fn run(args: &[String]) -> anyhow::Result<()> {
-    let ui = MainWindow::new()?;
-    ui.set_version(env!("CARGO_PKG_VERSION").into());
-    ui.set_updates_enabled(SELF_UPDATE);
-    ui.set_settings_dir(config::dir().map(|d| d.display().to_string()).unwrap_or_default().into());
-    let app = Rc::new(RefCell::new(App::new()?));
-
-    // Each callback borrows the app for its duration; Slint never re-enters them.
-    macro_rules! on {
-        ($setter:ident, |$app:ident, $ui:ident $(, $arg:ident)*| $body:expr) => {{
-            let app = app.clone();
-            let weak = ui.as_weak();
-            ui.$setter(move |$($arg),*| {
-                let $ui = weak.unwrap();
-                let mut $app = app.borrow_mut();
-                $body
-            });
-        }};
-    }
-    on!(on_terminal_key, |app, _ui, text, control, alt, shift, meta| app.on_key(&text, control, alt, shift, meta));
-    on!(on_terminal_pointer, |app, _ui, kind, button, x, y, ctrl, alt, shift| app.on_pointer(kind, button, x, y, Mods { ctrl, alt, shift }));
-    on!(on_terminal_scroll, |app, _ui, dy, x, y, ctrl, alt, shift| app.on_scroll(dy, x, y, Mods { ctrl, alt, shift }));
-    on!(on_scrollbar_set, |app, _ui, fraction| app.on_scrollbar(fraction));
-    on!(on_select_tab, |app, ui, index| {
-        app.select(index as usize);
-        ui.invoke_focus_terminal();
-    });
-    on!(on_close_tab, |app, ui, index| app.close_tab(index as usize, &ui));
-    on!(on_tab_hover, |app, _ui, index, hovered, x, y| app.tab_hover(index.max(0) as usize, hovered, x, y));
-    on!(on_tab_action, |app, ui, index, name| {
-        if name == "rename" {
-            app.rename_tab(index as usize, &ui);
-        } else if name == "options" {
-            app.select(index as usize);
-            app.session_options_for_active(&ui);
-        } else if name == "close-others" {
-            app.close_others(index as usize, &ui);
-        } else if let Some(id) = app.tabs.get(index as usize).map(|t| t.id).filter(|_| matches!(name.as_str(), "lock" | "lock-hide" | "unlock")) {
-            match name.as_str() {
-                "unlock" => app.ask_lock(vec![id], LockStep::Unlock, &ui),
-                hide => app.ask_lock(vec![id], LockStep::Lock { hide: hide == "lock-hide" }, &ui),
-            }
-        } else {
-            app.tab_action(index as usize, &name);
-            ui.invoke_focus_terminal();
-        }
-    });
-    on!(on_action, |app, ui, name| app.action(&name, &ui));
-    on!(on_connect_bar, |app, ui, text| app.connect_bar(&text, &ui));
-    on!(on_quick_edited, |app, ui, text| app.quick_search(&text, &ui));
-    on!(on_quick_answer, |app, ui, row, files| app.quick_answer(row, files, &ui));
-    on!(on_hostkey_answer, |app, ui, choice| app.answer_host_key(choice, &ui));
-    on!(on_auth_answer, |app, ui, ok| app.answer_auth(ok, &ui));
-    on!(on_quick_connect, |app, ui| app.quick_connect(&ui));
-    on!(on_find, |app, ui, text, match_case, backwards| {
-        app.renderer.set_find(Some((&text, match_case)));
-        let found = app.active_tab().is_some_and(|tab| {
-            tab.dirty = true;
-            tab.terminal.find(&text, match_case, backwards)
-        });
-        ui.set_find_status(if found || text.is_empty() { String::new() } else { tr!("Not found") }.into());
-    });
-    on!(on_browse, |app, ui, field| app.browse(&field, &ui));
-    on!(on_bar_button, |app, ui, index| app.bar_button(Commands::Bar, index as usize, &ui));
-    on!(on_bar_button_edit, |app, ui, index| app.bar_button_edit(Commands::Bar, index, &ui));
-    // 0 is the default bar, then the named bars in bar_names' order.
-    on!(on_bar_pick, |app, _ui, index| {
-        let bar = usize::try_from(index - 1).ok().and_then(|i| app.bar_names().into_iter().nth(i)).unwrap_or_default();
-        app.pick_bar(bar);
-    });
-    on!(on_bar_button_delete, |app, ui, index| app.bar_button_delete(Commands::Bar, index as usize, &ui));
-    on!(on_bar_button_move, |app, ui, from, to| app.bar_button_move(from.max(0) as usize, to.max(0) as usize, &ui));
-    on!(on_bar_button_drop, |app, _ui| app.save_options());
-    on!(on_bar_button_ok, |app, ui| app.bar_button_ok(&ui));
-    on!(on_keygen_ok, |app, ui| app.keygen_ok(&ui));
-    on!(on_keygen_type, |_app, ui| {
-        let kind = ui.get_kg_type().max(0) as usize;
-        if let Some((_, base)) = ssh::KEY_TYPES.get(kind) {
-            ui.set_kg_file(free_key_file(base).display().to_string().into());
-        }
-    });
-    on!(on_command_line, |app, ui, text| {
-        let text = text.to_string();
-        let immediate = ui.get_cw_immediate();
-        // Typed characters already went; Enter is all that is left to send.
-        let bytes = if immediate { b"\r".to_vec() } else { format!("{text}\r").into_bytes() };
-        if !app.send_to(ui.get_cw_target(), bytes) {
-            app.notify(tr!("No connected session to send the command to."));
-        }
-        if !immediate && !text.trim().is_empty() {
-            app.cw_history.retain(|h| *h != text);
-            app.cw_history.insert(0, text);
-            app.cw_history.truncate(30);
-            let history: Vec<SharedString> = std::iter::once(tr!("History").into()).chain(app.cw_history.iter().map(SharedString::from)).collect();
-            ui.set_cw_history(ModelRc::new(VecModel::from(history)));
-        }
-        ui.set_cw_text(SharedString::new());
-    });
-    on!(on_command_chars, |app, ui, text| {
-        if !text.is_empty() {
-            app.send_to(ui.get_cw_target(), text.as_bytes().to_vec());
-            ui.set_cw_text(SharedString::new());
-        }
-    });
-    on!(on_command_send, |app, ui, index| app.bar_button(Commands::Manager, index as usize, &ui));
-    on!(on_active_pick, |app, ui, index, add| {
-        app.active_pick(index.max(0) as usize, add);
-        if !add {
-            ui.invoke_focus_terminal();
-        }
-    });
-    on!(on_active_act, |app, ui, name| app.active_act(&name, &ui));
-    on!(on_active_filter, |_app, _ui, text| _app.tab_filter = text.trim().to_lowercase());
-    on!(on_command_filter, |app, ui, text| {
-        app.command_filter = text.to_string();
-        ui.set_command_selected(-1);
-        app.show_buttons(&ui);
-    });
-    on!(on_command_to_bar, |app, ui, index| {
-        if let Some(command) = usize::try_from(index).ok().and_then(|i| app.options.commands.get(i)).cloned() {
-            let bar = app.shown_bar.clone().unwrap_or_default();
-            app.options.buttons.push(config::BarButton { folder: String::new(), bar, ..command });
-            app.options.show_button_bar = true;
-            ui.set_show_button_bar(true);
-            app.save_options();
-            app.show_buttons(&ui);
-        }
-    });
-    on!(on_command_edit, |app, ui, index| app.bar_button_edit(Commands::Manager, index, &ui));
-    on!(on_command_delete, |app, ui, index| app.bar_button_delete(Commands::Manager, index as usize, &ui));
-    on!(on_command_folder, |app, ui, folder| app.toggle_command_folder(&folder, &ui));
-    macro_rules! kw {
-        ($setter:ident, |$app:ident, $ui:ident $(, $arg:ident)*| $body:expr) => {{
-            let app = app.clone();
-            let weak = ui.as_weak();
-            ui.global::<crate::KeywordEditor>().$setter(move |$($arg),*| {
-                let $ui = weak.unwrap();
-                let mut $app = app.borrow_mut();
-                $body
-            });
-        }};
-    }
-    kw!(on_pick_list, |app, ui, index| app.kw_pick_list(index.max(0) as usize, &ui));
-    kw!(on_new_list, |app, ui| app.kw_new_list(&ui));
-    kw!(on_rename_list, |app, ui, name| app.kw_rename_list(&name, &ui));
-    kw!(on_delete_list, |app, ui| app.kw_delete_list(&ui));
-    kw!(on_pick_row, |app, ui, index| app.kw_pick_row(usize::try_from(index).ok(), &ui));
-    kw!(on_add_row, |app, ui| app.kw_add_row(&ui));
-    kw!(on_remove_row, |app, ui| app.kw_remove_row(&ui));
-    kw!(on_edit_row, |app, ui| app.kw_edit_row(&ui));
-    kw!(on_pick_colour, |app, ui, colour| {
-        let hex = render::hex_text([colour.red(), colour.green(), colour.blue()]);
-        ui.global::<crate::KeywordEditor>().set_custom_colour(hex.into());
-        app.kw_edit_row(&ui);
-    });
-    on!(on_session_activate, |app, ui, index| app.session_activate(index as usize, &ui));
-    on!(on_session_toggle, |app, _ui, index| app.session_toggle(index as usize));
-    on!(on_scratch_act, |app, ui, name| app.scratch_act(&name, &ui));
-    on!(on_se_act, |app, ui, name| app.script_editor(&name, &ui));
-    on!(on_drop_answer, |app, ui, how| {
-        ui.set_dialog(DIALOG_NONE);
-        if how.is_empty() {
-            app.dropped.clear();
-        } else {
-            if ui.get_drop_always() {
-                app.options.drop_protocol = how.to_string();
-                app.save_options();
-            }
-            app.send_dropped(&how);
-        }
-        ui.invoke_focus_terminal();
-    });
-    on!(on_paste_answer, |app, ui, ok| {
-        ui.set_dialog(DIALOG_NONE);
-        if ok {
-            app.paste_text(&ui.get_paste_value());
-        }
-        ui.set_paste_value(SharedString::new());
-        ui.invoke_focus_terminal();
-    });
-    on!(on_adhoc_highlight, |app, _ui, text| {
-        app.adhoc = text.split_whitespace().map(String::from).collect();
-        app.apply_keywords();
-    });
-    on!(on_session_pick, |app, ui, index, add| app.session_pick(index.max(0) as usize, add, &ui));
-    on!(on_session_action, |app, ui, name| app.session_action(&name, &ui));
-    on!(on_session_drop, |app, ui, from, to| app.session_drop(from.max(0) as usize, to, &ui));
-    on!(on_session_filter, |app, ui, text| {
-        app.filter = text.to_string();
-        app.rows_dirty = true;
-        // The rows change under the selection: Enter then takes the first match.
-        ui.set_session_selected(-1);
-    });
-    on!(on_session_options_ok, |app, ui| app.session_options_ok(&ui));
-    on!(on_forward_edit, |app, ui, index| app.forward_edit(index, &ui));
-    on!(on_forward_remove, |app, ui, index| {
-        if let Ok(i) = usize::try_from(index) && i < app.so_forwards.len() {
-            app.so_forwards.remove(i);
-            app.show_forwards(&ui);
-            ui.set_so_forward_selected(-1);
-        }
-    });
-    on!(on_forward_ok, |app, ui| app.forward_ok(&ui));
-    on!(on_script_answer, |app, ui, choice| app.script_answer(choice, &ui));
-    on!(on_credential_edit, |app, ui, index| app.credential_edit(index, &ui));
-    on!(on_credential_remove, |app, ui, index| app.credential_remove(index, &ui));
-    on!(on_credential_ok, |app, ui| app.credential_ok(&ui));
-    on!(on_firewall_edit, |app, ui, index| app.firewall_edit(index, &ui));
-    on!(on_firewall_remove, |app, ui, index| app.firewall_remove(index, &ui));
-    on!(on_firewall_ok, |app, ui| app.firewall_ok(&ui));
-    on!(on_scheme_pick, |app, ui, index| app.scheme_pick(index.max(0) as usize, &ui));
-    on!(on_scheme_edited, |_app, ui| App::scheme_swatches(&ui));
-    on!(on_scheme_new, |app, ui| app.scheme_new(&ui));
-    on!(on_scheme_save, |app, ui| app.scheme_save(&ui));
-    on!(on_scheme_delete, |app, ui| app.scheme_delete(&ui));
-    on!(on_scheme_use_default, |app, ui| app.scheme_use_default(&ui));
-    on!(on_global_options_ok, |app, ui| app.global_options_ok(&ui));
-    on!(on_go_get_git, |app, ui| app.get_git(&ui));
-    on!(on_confirm_answer, |app, ui, yes| app.confirm_answer(yes, &ui));
-    on!(on_name_answer, |app, ui, ok| app.name_answer(ok, &ui));
-    on!(on_mp_answer, |app, ui, choice| app.master_password_answer(choice, &ui));
-    on!(on_files_click, |app, _ui, tab, side, row, ctrl, shift| {
-        if let Some(files) = app.tabs.get_mut(tab as usize).and_then(|t| t.files.as_mut()) {
-            files.click(side as usize, row.max(-1) as usize, ctrl, shift);
-        }
-    });
-    on!(on_files_open, |app, _ui, tab, side, row| {
-        let side = if side == 0 { sftp::Side::Local } else { sftp::Side::Remote };
-        if let Some(Err(e)) = app.tabs.get_mut(tab as usize).and_then(|t| t.files.as_mut()).map(|f| f.open(side, row as usize)) {
-            app.notify(e);
-        }
-    });
-    on!(on_files_go, |app, _ui, tab, side, text| {
-        let side = if side == 0 { sftp::Side::Local } else { sftp::Side::Remote };
-        if let Some(files) = app.tabs.get_mut(tab as usize).and_then(|t| t.files.as_mut()) {
-            files.go(side, text.trim().to_string());
-        }
-    });
-    on!(on_files_action, |app, ui, tab, side, name| app.files_action(tab as usize, side, &name, &ui));
-    on!(on_files_filter, |app, _ui, tab, side, text| {
-        let side = if side == 0 { sftp::Side::Local } else { sftp::Side::Remote };
-        if let Some(files) = app.tabs.get_mut(tab as usize).and_then(|t| t.files.as_mut()) {
-            files.filter(side, text.to_string());
-        }
-    });
-
-    // Closing the window with live sessions asks first.
+/// Drop any per-window native title-bar state before a window closes.
+fn forget_window_theme(ui: &MainWindow) {
+    #[cfg(target_os = "linux")]
     {
-        let app = app.clone();
-        let weak = ui.as_weak();
-        ui.window().on_close_requested(move || {
-            let may_exit = match (weak.upgrade(), app.try_borrow_mut()) {
-                (Some(ui), Ok(mut app)) => app.may_exit(&ui),
-                _ => true,
-            };
-            if may_exit { slint::CloseRequestResponse::HideWindow } else { slint::CloseRequestResponse::KeepWindowShown }
-        });
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|w| crate::titlebar::forget(w.id()));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = ui;
+}
+
+struct WindowEntry {
+    id: u64,
+    ui: Rc<MainWindow>,
+    app: WindowApp,
+}
+
+/// Owns the shared process state and every open OpenCRT window.
+struct Hub {
+    shared: Shared,
+    windows: Vec<WindowEntry>,
+    next_id: u64,
+    last_active: Option<u64>,
+}
+
+impl Hub {
+    fn new() -> Self {
+        Self {
+            shared: Shared::new(),
+            windows: Vec::new(),
+            next_id: 1,
+            last_active: None,
+        }
     }
 
-    // Files dropped from the desktop (Slint does not pass these on itself), and
-    // RDP keyboard input, which needs the physical keys Slint does not report.
-    {
-        use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
-        let app = app.clone();
-        let weak = ui.as_weak();
-        ui.window().on_winit_window_event(move |_, event| {
-            let (Ok(mut app), Some(ui)) = (app.try_borrow_mut(), weak.upgrade()) else {
-                return EventResult::Propagate;
-            };
-            match event {
-                WindowEvent::DroppedFile(path) => app.dropped_file(path, &ui),
-                WindowEvent::KeyboardInput { event, .. } if app.rdp_key(event, &ui) => {
-                    return EventResult::PreventDefault;
+    fn app(&mut self, win_id: u64) -> Option<App<'_>> {
+        self.shared.window_count = self.windows.len();
+        self.shared.other_live_tabs = self
+            .windows
+            .iter()
+            .filter(|w| w.id != win_id)
+            .map(|w| w.app.tabs.iter().filter(|t| t.state != State::Closed).count())
+            .sum();
+        let entry = self.windows.iter_mut().find(|w| w.id == win_id)?;
+        Some(App { win: &mut entry.app, shared: &mut self.shared })
+    }
+
+    /// If any shared background task belonged to a closing window, hand it to a surviving one.
+    fn hand_off_tasks(&mut self, closed_id: u64) {
+        let fallback = self.windows.first().map(|w| w.id).unwrap_or(0);
+        if let Some((owner, ..)) = &mut self.shared.update_check && *owner == closed_id {
+            *owner = fallback;
+        }
+        if let Some((owner, ..)) = &mut self.shared.update_install && *owner == closed_id {
+            *owner = fallback;
+        }
+        if let Some((owner, ..)) = &mut self.shared.git_download && *owner == closed_id {
+            *owner = fallback;
+        }
+    }
+
+    /// Record window geometry, scratchpad and open sessions before exiting.
+    fn save_exit_state(&mut self, focus_id: Option<u64>) {
+        if self.shared.saved_on_exit {
+            return;
+        }
+        self.shared.saved_on_exit = true;
+        let primary = focus_id
+            .and_then(|id| self.windows.iter().find(|w| w.id == id))
+            .or_else(|| self.last_active.and_then(|id| self.windows.iter().find(|w| w.id == id)))
+            .or_else(|| self.windows.first());
+        if let Some(entry) = primary {
+            let text = entry.ui.get_scratch_text();
+            self.shared.scratch_text = text.to_string();
+            if let Some(file) = &self.shared.scratch_file {
+                let _ = if text.is_empty() { std::fs::remove_file(file) } else { std::fs::write(file, text.as_str()) };
+            }
+            let window = entry.ui.window();
+            self.shared.options.window_maximized = window.is_maximized();
+            self.shared.options.dock_width = entry.ui.get_dock_width();
+            if !self.shared.options.window_maximized {
+                let size = window.size().to_logical(window.scale_factor());
+                (self.shared.options.window_width, self.shared.options.window_height) = (size.width, size.height);
+            }
+        }
+        // Saved sessions still open, in tab order across open windows, for "reopen at start-up".
+        let mut open_sessions = Vec::new();
+        let mut open_groups = Vec::new();
+        for entry in &self.windows {
+            for tab in &entry.app.tabs {
+                if let Some(session) = &tab.session {
+                    open_sessions.push(session.clone());
+                    open_groups.push(tab.group);
                 }
-                WindowEvent::Occluded(false) => app.repaint_all = true,
-                WindowEvent::Focused(false) => app.rdp_release_all(),
-                // Back from another program: its copied text may be pasted remotely.
-                WindowEvent::Focused(true) => app.rdp_offer_clipboard(),
-                _ => {}
             }
-            EventResult::Propagate
+        }
+        self.shared.options.open_sessions = open_sessions;
+        self.shared.options.open_groups = open_groups;
+        if self.shared.options_error.is_none()
+            && let Some(path) = config::options_file()
+            && config::save_options(&path, config::machine_options_file().as_deref(), &self.shared.options).is_ok()
+        {
+            crate::gitsync::changed();
+        }
+    }
+
+    /// Spawn and show a window (the initial window when `initial_args` is Some).
+    fn spawn_window(hub_rc: &Rc<RefCell<Hub>>, init: NewWindow, initial_args: Option<&[String]>) -> anyhow::Result<u64> {
+        let ui = Rc::new(MainWindow::new()?);
+        ui.set_version(env!("CARGO_PKG_VERSION").into());
+        ui.set_updates_enabled(SELF_UPDATE);
+        ui.set_settings_dir(config::dir().map(|d| d.display().to_string()).unwrap_or_default().into());
+
+        let (win_id, first) = {
+            let mut hub = hub_rc.borrow_mut();
+            let win_id = hub.next_id;
+            hub.next_id += 1;
+            let first = initial_args.is_some();
+            if first {
+                crate::terminal::set_user_schemes(&hub.shared.options.user_schemes);
+                crate::lang::apply(&hub.shared.options.language);
+                crate::proxy::set_firewalls(&hub.shared.options.firewalls);
+                if cfg!(windows) {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || tx.send(crate::local::wsl_distributions()));
+                    hub.shared.wsl_list = Some(rx);
+                }
+            }
+            let app = WindowApp::new(win_id, &hub.shared)?;
+            hub.windows.push(WindowEntry { id: win_id, ui: ui.clone(), app });
+            hub.shared.window_count = hub.windows.len();
+            hub.last_active = Some(win_id);
+            (win_id, first)
+        };
+
+        // Each callback borrows the Hub for its duration, then flushes pending
+        // window opens/closes outside the borrow.
+        macro_rules! on {
+            ($setter:ident, |$app:ident, $ui:ident $(, $arg:ident)*| $body:expr) => {{
+                let hub_rc = hub_rc.clone();
+                let weak = ui.as_weak();
+                ui.$setter(move |$($arg),*| {
+                    let result = {
+                        let Some($ui) = weak.upgrade() else { return Default::default() };
+                        let Ok(mut hub) = hub_rc.try_borrow_mut() else { return Default::default() };
+                        #[allow(unused_mut)]
+                        let Some(mut $app) = hub.app(win_id) else { return Default::default() };
+                        $body
+                    };
+                    Hub::flush(&hub_rc);
+                    result
+                });
+            }};
+        }
+        on!(on_terminal_key, |app, _ui, text, control, alt, shift, meta| app.on_key(&text, control, alt, shift, meta));
+        on!(on_terminal_pointer, |app, _ui, kind, button, x, y, ctrl, alt, shift| app.on_pointer(kind, button, x, y, Mods { ctrl, alt, shift }));
+        on!(on_terminal_scroll, |app, _ui, dy, x, y, ctrl, alt, shift| app.on_scroll(dy, x, y, Mods { ctrl, alt, shift }));
+        on!(on_scrollbar_set, |app, _ui, fraction| app.on_scrollbar(fraction));
+        on!(on_select_tab, |app, ui, index| {
+            app.select(index as usize);
+            ui.invoke_focus_terminal();
         });
+        on!(on_close_tab, |app, ui, index| app.close_tab(index as usize, &ui));
+        on!(on_tab_hover, |app, _ui, index, hovered, x, y| app.tab_hover(index.max(0) as usize, hovered, x, y));
+        on!(on_tab_action, |app, ui, index, name| {
+            if name == "double-click" {
+                app.tab_double_click(index as usize, &ui);
+            } else if name == "send-new-window" {
+                app.detach_tab(index as usize, &ui);
+            } else if name == "rename" {
+                app.rename_tab(index as usize, &ui);
+            } else if name == "options" {
+                app.select(index as usize);
+                app.session_options_for_active(&ui);
+            } else if name == "close-others" {
+                app.close_others(index as usize, &ui);
+            } else if let Some(id) = app.win.tabs.get(index as usize).map(|t| t.id).filter(|_| matches!(name.as_str(), "lock" | "lock-hide" | "unlock")) {
+                match name.as_str() {
+                    "unlock" => app.ask_lock(vec![id], LockStep::Unlock, &ui),
+                    hide => app.ask_lock(vec![id], LockStep::Lock { hide: hide == "lock-hide" }, &ui),
+                }
+            } else {
+                app.tab_action(index as usize, &name);
+                ui.invoke_focus_terminal();
+            }
+        });
+        on!(on_action, |app, ui, name| app.action(&name, &ui));
+        on!(on_connect_bar, |app, ui, text| app.connect_bar(&text, &ui));
+        on!(on_quick_edited, |app, ui, text| app.quick_search(&text, &ui));
+        on!(on_quick_answer, |app, ui, row, files| app.quick_answer(row, files, &ui));
+        on!(on_hostkey_answer, |app, ui, choice| app.answer_host_key(choice, &ui));
+        on!(on_auth_answer, |app, ui, ok| app.answer_auth(ok, &ui));
+        on!(on_quick_connect, |app, ui| app.quick_connect(&ui));
+        on!(on_find, |app, ui, text, match_case, backwards| {
+            app.win.renderer.set_find(Some((&text, match_case)));
+            let found = app.active_tab().is_some_and(|tab| {
+                tab.dirty = true;
+                tab.terminal.find(&text, match_case, backwards)
+            });
+            ui.set_find_status(if found || text.is_empty() { String::new() } else { tr!("Not found") }.into());
+        });
+        on!(on_browse, |app, ui, field| app.browse(&field, &ui));
+        on!(on_bar_button, |app, ui, index| app.bar_button(Commands::Bar, index as usize, &ui));
+        on!(on_bar_button_edit, |app, ui, index| app.bar_button_edit(Commands::Bar, index, &ui));
+        // 0 is the default bar, then the named bars in bar_names' order.
+        on!(on_bar_pick, |app, _ui, index| {
+            let bar = usize::try_from(index - 1).ok().and_then(|i| app.bar_names().into_iter().nth(i)).unwrap_or_default();
+            app.pick_bar(bar);
+        });
+        on!(on_bar_button_delete, |app, ui, index| app.bar_button_delete(Commands::Bar, index as usize, &ui));
+        on!(on_bar_button_move, |app, ui, from, to| app.bar_button_move(from.max(0) as usize, to.max(0) as usize, &ui));
+        on!(on_bar_button_drop, |app, _ui| app.save_options());
+        on!(on_bar_button_ok, |app, ui| app.bar_button_ok(&ui));
+        on!(on_keygen_ok, |app, ui| app.keygen_ok(&ui));
+        on!(on_keygen_type, |_app, ui| {
+            let kind = ui.get_kg_type().max(0) as usize;
+            if let Some((_, base)) = ssh::KEY_TYPES.get(kind) {
+                ui.set_kg_file(free_key_file(base).display().to_string().into());
+            }
+        });
+        on!(on_command_line, |app, ui, text| {
+            let text = text.to_string();
+            let immediate = ui.get_cw_immediate();
+            // Typed characters already went; Enter is all that is left to send.
+            let bytes = if immediate { b"\r".to_vec() } else { format!("{text}\r").into_bytes() };
+            if !app.send_to(ui.get_cw_target(), bytes) {
+                app.notify(tr!("No connected session to send the command to."));
+            }
+            if !immediate && !text.trim().is_empty() {
+                app.win.cw_history.retain(|h| *h != text);
+                app.win.cw_history.insert(0, text);
+                app.win.cw_history.truncate(30);
+                let history: Vec<SharedString> = std::iter::once(tr!("History").into()).chain(app.win.cw_history.iter().map(SharedString::from)).collect();
+                ui.set_cw_history(ModelRc::new(VecModel::from(history)));
+            }
+            ui.set_cw_text(SharedString::new());
+        });
+        on!(on_command_chars, |app, ui, text| {
+            if !text.is_empty() {
+                app.send_to(ui.get_cw_target(), text.as_bytes().to_vec());
+                ui.set_cw_text(SharedString::new());
+            }
+        });
+        on!(on_command_send, |app, ui, index| app.bar_button(Commands::Manager, index as usize, &ui));
+        on!(on_active_pick, |app, ui, index, add| {
+            app.active_pick(index.max(0) as usize, add);
+            if !add {
+                ui.invoke_focus_terminal();
+            }
+        });
+        on!(on_active_act, |app, ui, name| app.active_act(&name, &ui));
+        on!(on_active_filter, |app, _ui, text| app.win.tab_filter = text.trim().to_lowercase());
+        on!(on_command_filter, |app, ui, text| {
+            app.win.command_filter = text.to_string();
+            ui.set_command_selected(-1);
+            app.show_buttons(&ui);
+        });
+        on!(on_command_to_bar, |app, ui, index| {
+            if let Some(command) = usize::try_from(index).ok().and_then(|i| app.shared.options.commands.get(i)).cloned() {
+                let bar = app.win.shown_bar.clone().unwrap_or_default();
+                app.shared.options.buttons.push(config::BarButton { folder: String::new(), bar, ..command });
+                app.shared.options.show_button_bar = true;
+                ui.set_show_button_bar(true);
+                app.save_options();
+                app.show_buttons(&ui);
+            }
+        });
+        on!(on_command_edit, |app, ui, index| app.bar_button_edit(Commands::Manager, index, &ui));
+        on!(on_command_delete, |app, ui, index| app.bar_button_delete(Commands::Manager, index as usize, &ui));
+        on!(on_command_folder, |app, ui, folder| app.toggle_command_folder(&folder, &ui));
+        macro_rules! kw {
+            ($setter:ident, |$app:ident, $ui:ident $(, $arg:ident)*| $body:expr) => {{
+                let hub_rc = hub_rc.clone();
+                let weak = ui.as_weak();
+                ui.global::<crate::KeywordEditor>().$setter(move |$($arg),*| {
+                    {
+                        let Some($ui) = weak.upgrade() else { return };
+                        let Ok(mut hub) = hub_rc.try_borrow_mut() else { return };
+                        let Some(mut $app) = hub.app(win_id) else { return };
+                        $body;
+                    }
+                    Hub::flush(&hub_rc);
+                });
+            }};
+        }
+        kw!(on_pick_list, |app, ui, index| app.kw_pick_list(index.max(0) as usize, &ui));
+        kw!(on_new_list, |app, ui| app.kw_new_list(&ui));
+        kw!(on_rename_list, |app, ui, name| app.kw_rename_list(&name, &ui));
+        kw!(on_delete_list, |app, ui| app.kw_delete_list(&ui));
+        kw!(on_pick_row, |app, ui, index| app.kw_pick_row(usize::try_from(index).ok(), &ui));
+        kw!(on_add_row, |app, ui| app.kw_add_row(&ui));
+        kw!(on_remove_row, |app, ui| app.kw_remove_row(&ui));
+        kw!(on_edit_row, |app, ui| app.kw_edit_row(&ui));
+        kw!(on_pick_colour, |app, ui, colour| {
+            let hex = render::hex_text([colour.red(), colour.green(), colour.blue()]);
+            ui.global::<crate::KeywordEditor>().set_custom_colour(hex.into());
+            app.kw_edit_row(&ui);
+        });
+        on!(on_session_activate, |app, ui, index| app.session_activate(index as usize, &ui));
+        on!(on_session_toggle, |app, _ui, index| app.session_toggle(index as usize));
+        on!(on_scratch_act, |app, ui, name| app.scratch_act(&name, &ui));
+        on!(on_se_act, |app, ui, name| app.script_editor(&name, &ui));
+        on!(on_drop_answer, |app, ui, how| {
+            ui.set_dialog(DIALOG_NONE);
+            if how.is_empty() {
+                app.win.dropped.clear();
+            } else {
+                if ui.get_drop_always() {
+                    app.shared.options.drop_protocol = how.to_string();
+                    app.save_options();
+                }
+                app.send_dropped(&how);
+            }
+            ui.invoke_focus_terminal();
+        });
+        on!(on_paste_answer, |app, ui, ok| {
+            ui.set_dialog(DIALOG_NONE);
+            if ok {
+                app.paste_text(&ui.get_paste_value());
+            }
+            ui.set_paste_value(SharedString::new());
+            ui.invoke_focus_terminal();
+        });
+        on!(on_adhoc_highlight, |app, _ui, text| {
+            app.win.adhoc = text.split_whitespace().map(String::from).collect();
+            app.apply_keywords();
+        });
+        on!(on_session_pick, |app, ui, index, add| app.session_pick(index.max(0) as usize, add, &ui));
+        on!(on_session_action, |app, ui, name| app.session_action(&name, &ui));
+        on!(on_session_drop, |app, ui, from, to| app.session_drop(from.max(0) as usize, to, &ui));
+        on!(on_session_filter, |app, ui, text| {
+            app.win.filter = text.to_string();
+            app.win.rows_dirty = true;
+            // The rows change under the selection: Enter then takes the first match.
+            ui.set_session_selected(-1);
+        });
+        on!(on_session_options_ok, |app, ui| app.session_options_ok(&ui));
+        on!(on_forward_edit, |app, ui, index| app.forward_edit(index, &ui));
+        on!(on_forward_remove, |app, ui, index| {
+            if let Ok(i) = usize::try_from(index) && i < app.win.so_forwards.len() {
+                app.win.so_forwards.remove(i);
+                app.show_forwards(&ui);
+                ui.set_so_forward_selected(-1);
+            }
+        });
+        on!(on_forward_ok, |app, ui| app.forward_ok(&ui));
+        on!(on_script_answer, |app, ui, choice| app.script_answer(choice, &ui));
+        on!(on_credential_edit, |app, ui, index| app.credential_edit(index, &ui));
+        on!(on_credential_remove, |app, ui, index| app.credential_remove(index, &ui));
+        on!(on_credential_ok, |app, ui| app.credential_ok(&ui));
+        on!(on_firewall_edit, |app, ui, index| app.firewall_edit(index, &ui));
+        on!(on_firewall_remove, |app, ui, index| app.firewall_remove(index, &ui));
+        on!(on_firewall_ok, |app, ui| app.firewall_ok(&ui));
+        on!(on_scheme_pick, |app, ui, index| app.scheme_pick(index.max(0) as usize, &ui));
+        on!(on_scheme_edited, |_app, ui| App::scheme_swatches(&ui));
+        on!(on_scheme_new, |app, ui| app.scheme_new(&ui));
+        on!(on_scheme_save, |app, ui| app.scheme_save(&ui));
+        on!(on_scheme_delete, |app, ui| app.scheme_delete(&ui));
+        on!(on_scheme_use_default, |app, ui| app.scheme_use_default(&ui));
+        on!(on_global_options_ok, |app, ui| app.global_options_ok(&ui));
+        on!(on_go_get_git, |app, ui| app.get_git(&ui));
+        on!(on_confirm_answer, |app, ui, yes| app.confirm_answer(yes, &ui));
+        on!(on_name_answer, |app, ui, ok| app.name_answer(ok, &ui));
+        on!(on_mp_answer, |app, ui, choice| app.master_password_answer(choice, &ui));
+        on!(on_files_click, |app, _ui, tab, side, row, ctrl, shift| {
+            if let Some(files) = app.win.tabs.get_mut(tab as usize).and_then(|t| t.files.as_mut()) {
+                files.click(side as usize, row.max(-1) as usize, ctrl, shift);
+            }
+        });
+        on!(on_files_open, |app, _ui, tab, side, row| {
+            let side = if side == 0 { sftp::Side::Local } else { sftp::Side::Remote };
+            if let Some(Err(e)) = app.win.tabs.get_mut(tab as usize).and_then(|t| t.files.as_mut()).map(|f| f.open(side, row as usize)) {
+                app.notify(e);
+            }
+        });
+        on!(on_files_go, |app, _ui, tab, side, text| {
+            let side = if side == 0 { sftp::Side::Local } else { sftp::Side::Remote };
+            if let Some(files) = app.win.tabs.get_mut(tab as usize).and_then(|t| t.files.as_mut()) {
+                files.go(side, text.trim().to_string());
+            }
+        });
+        on!(on_files_action, |app, ui, tab, side, name| app.files_action(tab as usize, side, &name, &ui));
+        on!(on_files_filter, |app, _ui, tab, side, text| {
+            let side = if side == 0 { sftp::Side::Local } else { sftp::Side::Remote };
+            if let Some(files) = app.win.tabs.get_mut(tab as usize).and_then(|t| t.files.as_mut()) {
+                files.filter(side, text.to_string());
+            }
+        });
+
+        // Closing one window with live sessions asks first; closing the last window exits.
+        {
+            let hub_rc = hub_rc.clone();
+            let weak = ui.as_weak();
+            ui.window().on_close_requested(move || {
+                let (Some(ui), Ok(mut hub)) = (weak.upgrade(), hub_rc.try_borrow_mut()) else {
+                    return slint::CloseRequestResponse::HideWindow;
+                };
+                let may_close = match hub.app(win_id) {
+                    Some(mut app) => app.may_close_window(&ui),
+                    None => true,
+                };
+                if !may_close {
+                    return slint::CloseRequestResponse::KeepWindowShown;
+                }
+                if hub.windows.len() <= 1 {
+                    hub.save_exit_state(Some(win_id));
+                } else {
+                    hub.shared.scratch_text = ui.get_scratch_text().to_string();
+                }
+                forget_window_theme(&ui);
+                hub.windows.retain(|w| w.id != win_id);
+                hub.shared.window_count = hub.windows.len();
+                hub.hand_off_tasks(win_id);
+                if hub.last_active == Some(win_id) {
+                    hub.last_active = hub.windows.last().map(|w| w.id);
+                }
+                if hub.windows.is_empty() {
+                    let _ = slint::quit_event_loop();
+                }
+                slint::CloseRequestResponse::HideWindow
+            });
+        }
+
+        // Files dropped from the desktop (Slint does not pass these on itself), and
+        // RDP keyboard input, which needs the physical keys Slint does not report.
+        {
+            use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
+            let hub_rc = hub_rc.clone();
+            let weak = ui.as_weak();
+            ui.window().on_winit_window_event(move |_, event| {
+                let (Ok(mut hub), Some(ui)) = (hub_rc.try_borrow_mut(), weak.upgrade()) else {
+                    return EventResult::Propagate;
+                };
+                if matches!(event, WindowEvent::Focused(true)) {
+                    hub.last_active = Some(win_id);
+                }
+                let Some(mut app) = hub.app(win_id) else {
+                    return EventResult::Propagate;
+                };
+                match event {
+                    WindowEvent::DroppedFile(path) => app.dropped_file(path, &ui),
+                    WindowEvent::KeyboardInput { event, .. } if app.rdp_key(event, &ui) => {
+                        return EventResult::PreventDefault;
+                    }
+                    WindowEvent::Occluded(false) => app.win.repaint_all = true,
+                    WindowEvent::Focused(false) => app.rdp_release_all(),
+                    // Back from another program: its copied text may be pasted remotely.
+                    WindowEvent::Focused(true) => app.rdp_offer_clipboard(),
+                    _ => {}
+                }
+                EventResult::Propagate
+            });
+        }
+
+        {
+            let mut hub = hub_rc.borrow_mut();
+            let mut app = hub.app(win_id).expect("window was just inserted");
+            show_scheme_lists(&ui);
+            ui.set_panes(ModelRc::from(app.win.pane_model.clone()));
+            ui.set_files_views(ModelRc::from(app.win.files_model.clone()));
+            ui.set_show_toolbar(app.shared.options.show_toolbar);
+            ui.set_trace(app.shared.options.trace);
+            ui.set_windows(cfg!(windows));
+            if !app.shared.wsl_distros.is_empty() {
+                let names = app.shared.wsl_distros.iter().map(SharedString::from).collect::<Vec<_>>();
+                ui.set_wsl_distros(ModelRc::new(VecModel::from(names)));
+            }
+            ui.set_show_statusbar(app.shared.options.show_statusbar);
+            ui.set_show_menubar(app.shared.options.show_menubar);
+            ui.set_show_connect_bar(app.shared.options.show_connect_bar);
+            app.show_connect_history(&ui);
+            ui.set_theme_mode(app.shared.options.theme.index());
+            app.show_languages(&ui);
+            apply_desktop_colours(&ui, app.shared.options.theme);
+            ui.global::<crate::Theme>().set_ui_scale(app.shared.options.ui_scale());
+            app.show_snapshots(&ui);
+            ui.set_sessions_open(app.shared.options.session_manager_open);
+            ui.set_dock_width(app.shared.options.dock_width.clamp(150.0, 600.0));
+            ui.set_show_button_bar(app.shared.options.show_button_bar);
+            ui.set_commands_open(app.shared.options.command_manager_open && !app.shared.options.session_manager_open);
+            ui.set_command_window(app.shared.options.show_command_window);
+            ui.set_paste_on_right(app.shared.options.paste_on_right_click);
+            app.show_buttons(&ui);
+            ui.set_scratch_text(app.shared.scratch_text.clone().into());
+            let o = &app.shared.options;
+            if o.window_width >= 400.0 && o.window_height >= 250.0 {
+                ui.window().set_size(slint::LogicalSize::new(o.window_width, o.window_height));
+            }
+            if first {
+                ui.window().set_maximized(o.window_maximized);
+                if app.shared.options.agent_load_keys {
+                    let keys = app.shared.options.agent_keys.clone();
+                    app.win.agent_queue.extend(keys);
+                    app.agent_next(&ui);
+                }
+                // Before the load-error notices, so its own notice does not hide them.
+                app.apply_tftp();
+                // TOML errors span several lines; the status bar has room for one.
+                let first_line = |e: &str| e.lines().next().unwrap_or_default().to_string();
+                if let Some(e) = app.shared.options_error.clone() {
+                    app.notify(format!("options.toml could not be loaded (left unchanged, defaults in use): {}", first_line(&e)));
+                }
+                if let Some(e) = app.shared.store_error.clone() {
+                    app.notify(format!("sessions.toml could not be loaded (left unchanged): {}", first_line(&e)));
+                }
+                if let Ok(exe) = std::env::current_exe() {
+                    update::clean_up(&exe);
+                }
+            }
+
+            app.win.pixels = (1000, 600); // provisional size until the first layout
+            if let Some(args) = initial_args {
+                app.open_args(args, &ui);
+                // Nothing asked for on the command line: reopen last time's sessions if wanted.
+                if args.is_empty() && app.shared.options.reopen_sessions {
+                    let paths = app.shared.options.open_sessions.clone();
+                    let groups = app.shared.options.open_groups.clone();
+                    let sessions: Vec<(Session, usize)> = paths
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, p)| Some((app.shared.store.sessions.iter().find(|s| s.path() == *p)?.clone(), groups.get(i).copied().unwrap_or(0))))
+                        .collect();
+                    app.win.pixels = (1000, 600);
+                    // Each connects when first shown, so a start does not raise every login at once.
+                    app.win.defer_connect = true;
+                    for (session, group) in sessions {
+                        let target = Target::from_session(&session, &app.shared.options.credentials);
+                        app.open_tab(target, Some(&session));
+                        if let Some(tab) = app.win.tabs.last_mut() {
+                            tab.group = group;
+                        }
+                    }
+                    compact_groups(&mut app.win.tabs);
+                    app.win.defer_connect = false;
+                }
+            } else {
+                match init {
+                    NewWindow::Empty => {}
+                    NewWindow::Connect { target, session, via, cipher } => {
+                        app.open_tab_via(*target, session.as_deref(), via);
+                        if let (Some(tab), Some(cipher)) = (app.win.tabs.last_mut(), cipher) {
+                            tab.cipher = cipher;
+                        }
+                    }
+                    NewWindow::AdoptTab(tab) => app.adopt_tab(*tab),
+                }
+            }
+        }
+
+        ui.show()?;
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|w| w.focus_window());
+        ui.invoke_focus_terminal();
+        Ok(win_id)
     }
 
-    {
-        let mut app = app.borrow_mut();
-        crate::terminal::set_user_schemes(&app.options.user_schemes);
-        show_scheme_lists(&ui);
-        ui.set_panes(ModelRc::from(app.pane_model.clone()));
-        ui.set_files_views(ModelRc::from(app.files_model.clone()));
-        ui.set_show_toolbar(app.options.show_toolbar);
-        ui.set_trace(app.options.trace);
-        ui.set_windows(cfg!(windows));
-        if cfg!(windows) {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || tx.send(crate::local::wsl_distributions()));
-            app.wsl_list = Some(rx);
-        }
-        ui.set_show_statusbar(app.options.show_statusbar);
-        ui.set_show_menubar(app.options.show_menubar);
-        ui.set_show_connect_bar(app.options.show_connect_bar);
-        app.show_connect_history(&ui);
-        ui.set_theme_mode(app.options.theme.index());
-        // The chosen language, or the system's; also loads the Rust texts' translations.
-        crate::lang::apply(&app.options.language);
-        app.show_languages(&ui);
-        apply_desktop_colours(&ui, app.options.theme);
-        ui.global::<crate::Theme>().set_ui_scale(app.options.ui_scale());
-        crate::proxy::set_firewalls(&app.options.firewalls);
-        app.show_snapshots(&ui);
-        if app.options.agent_load_keys {
-            let keys = app.options.agent_keys.clone();
-            app.agent_queue.extend(keys);
-            app.agent_next(&ui);
-        }
-        ui.set_sessions_open(app.options.session_manager_open);
-        ui.set_dock_width(app.options.dock_width.clamp(150.0, 600.0));
-        ui.set_show_button_bar(app.options.show_button_bar);
-        ui.set_commands_open(app.options.command_manager_open && !app.options.session_manager_open);
-        ui.set_command_window(app.options.show_command_window);
-        ui.set_paste_on_right(app.options.paste_on_right_click);
-        app.show_buttons(&ui);
-        let o = &app.options;
-        if o.window_width >= 400.0 && o.window_height >= 250.0 {
-            ui.window().set_size(slint::LogicalSize::new(o.window_width, o.window_height));
-        }
-        ui.window().set_maximized(o.window_maximized);
-        // Before the load-error notices, so its own notice does not hide them.
-        app.apply_tftp();
-        // TOML errors span several lines; the status bar has room for one.
-        let first_line = |e: &str| e.lines().next().unwrap_or_default().to_string();
-        if let Some(e) = app.options_error.clone() {
-            app.notify(format!("options.toml could not be loaded (left unchanged, defaults in use): {}", first_line(&e)));
-        }
-        if let Some(e) = app.store_error.clone() {
-            app.notify(format!("sessions.toml could not be loaded (left unchanged): {}", first_line(&e)));
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            update::clean_up(&exe);
+    /// Execute any pending window opens, closes, or whole-app exit outside any Hub borrow.
+    fn flush(hub_rc: &Rc<RefCell<Hub>>) {
+        loop {
+            let (exit, closing, opening) = {
+                let Ok(mut hub) = hub_rc.try_borrow_mut() else {
+                    return;
+                };
+                if hub.shared.pending_exit {
+                    hub.shared.pending_exit = false;
+                    hub.save_exit_state(None);
+                    let windows = std::mem::take(&mut hub.windows);
+                    hub.shared.window_count = 0;
+                    (true, windows, Vec::new())
+                } else {
+                    let mut closing = Vec::new();
+                    let mut i = 0;
+                    while i < hub.windows.len() {
+                        if hub.windows[i].app.close_requested {
+                            if hub.windows.len() == 1 {
+                                let id = hub.windows[i].id;
+                                hub.save_exit_state(Some(id));
+                            }
+                            let entry = hub.windows.remove(i);
+                            hub.hand_off_tasks(entry.id);
+                            if hub.last_active == Some(entry.id) {
+                                hub.last_active = hub.windows.last().map(|w| w.id);
+                            }
+                            closing.push(entry);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    hub.shared.window_count = hub.windows.len();
+                    let opening = std::mem::take(&mut hub.shared.pending_windows);
+                    (hub.windows.is_empty() && !closing.is_empty() && opening.is_empty(), closing, opening)
+                }
+            };
+            for entry in closing {
+                forget_window_theme(&entry.ui);
+                let _ = entry.ui.hide();
+            }
+            if exit {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            if opening.is_empty() {
+                return;
+            }
+            for req in opening {
+                if let Err(e) = Self::spawn_window(hub_rc, req, None)
+                    && let Ok(mut hub) = hub_rc.try_borrow_mut()
+                    && let Some(first) = hub.windows.first_mut()
+                {
+                    first.app.notice = Some((one_line(&format!("Cannot open new window: {e:#}")), Instant::now() + NOTICE));
+                }
+            }
         }
     }
 
-    {
-        let mut app = app.borrow_mut();
-        app.pixels = (1000, 600); // provisional size until the first layout
-        app.open_args(args, &ui);
-        match () {
-            // Nothing asked for on the command line: reopen last time's sessions if wanted.
-            () if args.is_empty() && app.options.reopen_sessions => {
-                let paths = app.options.open_sessions.clone();
-                let groups = app.options.open_groups.clone();
-                let sessions: Vec<(Session, usize)> = paths
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, p)| Some((app.store.sessions.iter().find(|s| s.path() == *p)?.clone(), groups.get(i).copied().unwrap_or(0))))
-                    .collect();
-                app.pixels = (1000, 600);
-                // Each connects when first shown, so a start does not raise every login at once.
-                app.defer_connect = true;
-                for (session, group) in sessions {
-                    let target = Target::from_session(&session, &app.options.credentials);
-                    app.open_tab(target, Some(&session));
-                    if let Some(tab) = app.tabs.last_mut() {
-                        tab.group = group;
+    /// Drive all open windows and process-wide receivers on the 15 ms timer.
+    fn tick(hub_rc: &Rc<RefCell<Hub>>, handed_over: &std::sync::mpsc::Receiver<Vec<String>>) {
+        {
+            // A file dialog runs a nested event loop on macOS, so this can fire while
+            // the callback that opened it still holds the Hub: skip that tick.
+            let Ok(mut hub) = hub_rc.try_borrow_mut() else {
+                return;
+            };
+            let hub = &mut *hub;
+            if let Some(names) = hub.shared.wsl_list.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                hub.shared.wsl_list = None;
+                hub.shared.wsl_distros = names;
+                hub.shared.wsl_rev += 1;
+            }
+            // Collect any tabs waiting for Python across all open windows.
+            for entry in &mut hub.windows {
+                for tab in &mut entry.app.tabs {
+                    if let Some(script) = tab.wants_python.take() {
+                        hub.shared.python_waiting.push((tab.id, script));
                     }
                 }
-                compact_groups(&mut app.tabs);
-                app.defer_connect = false;
             }
-            () => {}
+            if hub.shared.python_download.is_none() {
+                if let Some((id, script)) = hub.shared.python_waiting.pop() {
+                    let target_id = hub.last_active.or_else(|| hub.windows.first().map(|w| w.id));
+                    if let Some(win_id) = target_id
+                        && let Some(mut app) = hub.app(win_id)
+                    {
+                        app.get_python(id, script);
+                    }
+                }
+            } else if let Some(rx) = &hub.shared.python_download {
+                let finished = match rx.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(_) => Some(Err("the download stopped".to_string())),
+                };
+                if let Some(result) = finished {
+                    hub.shared.python_download = None;
+                    for (id, script) in std::mem::take(&mut hub.shared.python_waiting) {
+                        for entry in &mut hub.windows {
+                            let Some(tab) = entry.app.tabs.iter_mut().find(|t| t.id == id) else {
+                                continue;
+                            };
+                            if let Err(e) = result.clone().and_then(|_| tab.start_script(&script)) {
+                                tab.terminal.feed(format!("\r\n\x1b[33mScript {}: cannot get Python: {e}\x1b[0m\r\n", file_name(&script)).as_bytes());
+                                tab.dirty = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            // `/T` hand-over goes to the most recently active window (or the first).
+            while let Ok(args) = handed_over.try_recv() {
+                let target_id = hub.last_active.or_else(|| hub.windows.first().map(|w| w.id));
+                if let Some(win_id) = target_id
+                    && let Some(ui) = hub.windows.iter().find(|w| w.id == win_id).map(|w| w.ui.clone())
+                    && let Some(mut app) = hub.app(win_id)
+                {
+                    app.open_args(&args, &ui);
+                    ui.window().set_minimized(false);
+                    use slint::winit_030::WinitWindowAccessor;
+                    ui.window().with_winit_window(|w| w.focus_window());
+                }
+            }
+            let ids: Vec<u64> = hub.windows.iter().map(|w| w.id).collect();
+            for win_id in ids {
+                let Some(ui) = hub.windows.iter().find(|w| w.id == win_id).map(|w| w.ui.clone()) else {
+                    continue;
+                };
+                if let Some(mut app) = hub.app(win_id) {
+                    app.sync_shared(&ui);
+                    app.tick(&ui);
+                }
+            }
         }
+        Self::flush(hub_rc);
     }
+}
+
+pub fn run(args: &[String]) -> anyhow::Result<()> {
+    let hub = Rc::new(RefCell::new(Hub::new()));
+    Hub::spawn_window(&hub, NewWindow::Empty, Some(args))?;
 
     let handed_over = crate::instance::listen();
     let timer = Timer::default();
     {
-        let app = app.clone();
-        let weak = ui.as_weak();
+        let hub = hub.clone();
         timer.start(TimerMode::Repeated, POLL, move || {
-            // A file dialog runs a nested event loop on macOS, so this can fire while
-            // the callback that opened it still holds the app: skip that tick.
-            let (Some(ui), Ok(mut app)) = (weak.upgrade(), app.try_borrow_mut()) else {
-                return;
-            };
-            while let Ok(args) = handed_over.try_recv() {
-                app.open_args(&args, &ui);
-                ui.window().set_minimized(false);
-                use slint::winit_030::WinitWindowAccessor;
-                ui.window().with_winit_window(|w| w.focus_window());
-            }
-            app.tick(&ui);
+            Hub::tick(&hub, &handed_over);
         });
     }
-    let scratch_file = config::dir().map(|d| d.join("scratchpad.txt"));
-    if let Some(text) = scratch_file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()) {
-        ui.set_scratch_text(text.into());
-    }
-    ui.run()?;
-    if let Some(file) = &scratch_file {
-        let text = ui.get_scratch_text();
-        let _ = if text.is_empty() { std::fs::remove_file(file) } else { std::fs::write(file, text.as_str()) };
-    }
-
-    // Remember the window for next time (its normal size when not maximised).
-    let window = ui.window();
-    let mut app = app.borrow_mut();
-    app.options.window_maximized = window.is_maximized();
-    app.options.dock_width = ui.get_dock_width();
-    if !app.options.window_maximized {
-        let size = window.size().to_logical(window.scale_factor());
-        (app.options.window_width, app.options.window_height) = (size.width, size.height);
-    }
-    // Saved sessions still open, in tab order, for "reopen at start-up".
-    app.options.open_sessions = app.tabs.iter().filter_map(|t| t.session.clone()).collect();
-    app.options.open_groups = app.tabs.iter().filter(|t| t.session.is_some()).map(|t| t.group).collect();
-    app.save_options();
+    slint::run_event_loop()?;
+    hub.borrow_mut().save_exit_state(None);
     Ok(())
 }
 
@@ -10159,5 +10719,46 @@ mod tests {
         assert!(text.contains("line 4"), "{text}");
         assert!(text.contains("c.py"), "{text}");
         assert!(!text.contains("a.py"), "clean files stay quiet in summary: {text}");
+    }
+
+    #[test]
+    fn clone_in_new_window_and_adopt_tab_state() {
+        let mut shared = Shared::new();
+        let mut win1 = WindowApp::new(1, &shared).unwrap();
+        let mut win2 = WindowApp::new(2, &shared).unwrap();
+
+        let target = Target { host: "router1".into(), port: 22, user: "admin".into(), ..Default::default() };
+        let mut tab = Tab::new(target.clone(), Terminal::new(80, 24));
+        tab.group = 2;
+        tab.unseen = true;
+        win1.tabs.push(tab);
+
+        {
+            let mut app = App { win: &mut win1, shared: &mut shared };
+            app.clone_tab(0, true);
+        }
+        assert_eq!(shared.pending_windows.len(), 1);
+        match shared.pending_windows.pop().unwrap() {
+            NewWindow::Connect { target: cloned, session, via, cipher } => {
+                assert_eq!(cloned.host, "router1");
+                assert_eq!(cloned.user, "admin");
+                assert!(session.is_none());
+                assert!(via.is_none());
+                assert!(cipher.is_none());
+            }
+            _ => panic!("expected NewWindow::Connect"),
+        }
+
+        let moved = win1.tabs.remove(0);
+        {
+            let mut app2 = App { win: &mut win2, shared: &mut shared };
+            app2.adopt_tab(moved);
+        }
+        assert_eq!(win2.tabs.len(), 1);
+        assert_eq!(win2.active, 0);
+        assert_eq!(win2.tabs[0].group, 0);
+        assert!(!win2.tabs[0].unseen);
+        assert!(win2.tabs[0].dirty);
+        assert_eq!(win2.tabs[0].target.host, "router1");
     }
 }

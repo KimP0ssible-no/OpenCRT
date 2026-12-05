@@ -628,6 +628,10 @@ pub struct Options {
     pub cursor: Cursor,
     /// What the terminal bell does.
     pub bell: Bell,
+    /// What double-clicking a session tab does.
+    pub tab_double_click: TabDoubleClick,
+    /// Quick Connect: open in a tab by default (unchecked opens a new window).
+    pub quick_connect_in_tab: bool,
     /// Light or dark window chrome, or whatever the system uses.
     pub theme: UiTheme,
     /// Interface language (a folder under `lang/`): "" follows the system, "en" is English.
@@ -977,6 +981,31 @@ impl Bell {
     pub const ALL: [Bell; 3] = [Bell::Visual, Bell::Sound, Bell::Off];
 }
 
+/// What double-clicking a session tab does (Global Options > Terminal).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TabDoubleClick {
+    #[default]
+    None,
+    Close,
+    Clone,
+    CloneNewWindow,
+    SendNewWindow,
+    Rename,
+}
+
+impl TabDoubleClick {
+    /// In the order of the Global Options list.
+    pub const ALL: [TabDoubleClick; 6] = [
+        TabDoubleClick::None,
+        TabDoubleClick::Close,
+        TabDoubleClick::Clone,
+        TabDoubleClick::CloneNewWindow,
+        TabDoubleClick::SendNewWindow,
+        TabDoubleClick::Rename,
+    ];
+}
+
 /// A saved command (Button Bar button or Command Manager entry): sends `text`
 /// (with `\r`-style escapes) to the active session.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1172,6 +1201,8 @@ impl Default for Options {
             open_groups: Vec::new(),
             cursor: Cursor::Block,
             bell: Bell::Visual,
+            tab_double_click: TabDoubleClick::None,
+            quick_connect_in_tab: true,
             theme: UiTheme::System,
             language: String::new(),
             // macOS menus use 13 points; Linux follows the desktop's font.
@@ -1783,5 +1814,25 @@ mod tests {
         assert_eq!(expand_log_path("%Y-%M-%D_%h%m%s.log", "", "", now), "2026-03-07_090502.log");
         // Substituted text is not expanded again; unknown and trailing `%` stay.
         assert_eq!(expand_log_path("%S %% %x %", "a%H", "h", now), "a%H % %x %");
+    }
+
+    #[test]
+    fn tab_double_click_and_quick_connect_in_tab_round_trip() {
+        let mut options = Options::default();
+        assert_eq!(options.tab_double_click, TabDoubleClick::None);
+        assert!(options.quick_connect_in_tab);
+
+        for action in TabDoubleClick::ALL {
+            options.tab_double_click = action;
+            options.quick_connect_in_tab = false;
+            let text = toml::to_string(&options).unwrap();
+            let loaded: Options = toml::from_str(&text).unwrap();
+            assert_eq!(loaded.tab_double_click, action);
+            assert!(!loaded.quick_connect_in_tab);
+        }
+
+        let from_kebab: Options = toml::from_str("tab_double_click = \"clone-new-window\"\nquick_connect_in_tab = false\n").unwrap();
+        assert_eq!(from_kebab.tab_double_click, TabDoubleClick::CloneNewWindow);
+        assert!(!from_kebab.quick_connect_in_tab);
     }
 }

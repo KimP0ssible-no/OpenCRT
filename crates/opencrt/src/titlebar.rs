@@ -2,10 +2,11 @@
 //! scheme that matches OpenCRT's theme (org_kde_kwin_server_decoration_palette).
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use slint::winit_030::winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
-use slint::winit_030::winit::window::{Theme, Window};
+use slint::winit_030::winit::window::{Theme, Window, WindowId};
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry::WlRegistry, wl_surface::WlSurface};
@@ -21,9 +22,11 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 wayland_client::delegate_noop!(State: ignore Manager);
 wayland_client::delegate_noop!(State: ignore Palette);
 
+type PaletteEntry = (Connection, EventQueue<State>, Palette);
+
 thread_local! {
-    /// Kept while the window lives: KWin drops the colours with the palette object.
-    static PALETTE: RefCell<Option<(Connection, EventQueue<State>, Palette)>> = const { RefCell::new(None) };
+    /// Kept while each window lives: KWin drops the colours with the palette object.
+    static PALETTES: RefCell<HashMap<WindowId, PaletteEntry>> = RefCell::new(HashMap::new());
 }
 
 /// Breeze Dark or Breeze Light for `theme`; None goes back to the desktop's scheme.
@@ -33,14 +36,24 @@ pub fn follow(window: &Window, theme: Option<Theme>) {
         Some(Theme::Light) => scheme_path("BreezeLight"),
         None => String::new(),
     };
-    PALETTE.with_borrow_mut(|slot| {
-        if slot.is_none() && !scheme.is_empty() {
-            *slot = palette_for(window);
+    let id = window.id();
+    PALETTES.with_borrow_mut(|palettes| {
+        if !palettes.contains_key(&id) && !scheme.is_empty()
+            && let Some(entry) = palette_for(window)
+        {
+            palettes.insert(id, entry);
         }
-        if let Some((connection, _, palette)) = slot {
+        if let Some((connection, _, palette)) = palettes.get(&id) {
             palette.set_palette(scheme);
             let _ = connection.flush();
         }
+    });
+}
+
+/// Drop the palette object for a window that is closing.
+pub fn forget(id: WindowId) {
+    PALETTES.with_borrow_mut(|palettes| {
+        palettes.remove(&id);
     });
 }
 

@@ -2591,6 +2591,19 @@ impl App {
         }
     }
 
+    /// Copy the active tab's selection to the clipboard and paste it directly,
+    /// without racing a clipboard round-trip or pasting stale text when nothing
+    /// is selected.
+    fn copy_and_paste(&mut self) {
+        let Some(text) = self.tabs.get(self.active).and_then(|t| t.terminal.selection_text()) else {
+            return;
+        };
+        if let Some(clipboard) = self.clipboard.as_mut() {
+            let _ = clipboard.set_text(text.clone());
+        }
+        self.paste_checked(text);
+    }
+
     fn paste_checked(&mut self, text: String) {
         // Several lines can run several commands at once: ask first if wanted
         // (the dialog is raised on the next tick, which has the UI).
@@ -2986,10 +2999,7 @@ impl App {
                 }
             }
             "paste" => self.paste(),
-            "copy-paste" => {
-                self.copy();
-                self.paste();
-            }
+            "copy-paste" => self.copy_and_paste(),
             "select-all" | "clear-scrollback" | "clear-screen" | "clear-all" | "reset" => {
                 if let Some(tab) = self.active_tab() {
                     // Local only: the host is not told.
@@ -10159,5 +10169,29 @@ mod tests {
         assert!(text.contains("line 4"), "{text}");
         assert!(text.contains("c.py"), "{text}");
         assert!(!text.contains("a.py"), "clean files stay quiet in summary: {text}");
+    }
+
+    #[test]
+    fn copy_and_paste_uses_selection_without_clipboard_round_trip() {
+        let mut app = App::new().unwrap();
+        app.clipboard = None;
+        app.options.confirm_multiline_paste = true;
+
+        let mut tab = Tab::new(Target::default(), Terminal::new(40, 10));
+        tab.state = State::Connected;
+        tab.terminal.feed(b"show ip int brief\r\nshow version");
+        app.tabs.push(tab);
+
+        // With no selection, copy_and_paste does nothing.
+        app.copy_and_paste();
+        assert!(app.pending_paste.is_none());
+
+        // With a multi-line selection, copy_and_paste sends it through paste_checked
+        // directly without needing the system clipboard to round-trip it.
+        app.tabs[0].terminal.select_all();
+        app.copy_and_paste();
+        let pasted = app.pending_paste.take().expect("multi-line selection should queue paste confirmation");
+        assert!(pasted.contains("show ip int brief"), "{pasted:?}");
+        assert!(pasted.contains("show version"), "{pasted:?}");
     }
 }

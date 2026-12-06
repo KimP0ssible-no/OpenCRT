@@ -6500,6 +6500,11 @@ export component MainWindow inherits Window {
                             enabled: root.session-live;
                             activated => { root.action("paste"); }
                         }
+                        MenuItem {
+                            title: @tr("Copy and Paste");
+                            enabled: root.has-selection && root.session-live;
+                            activated => { root.action("copy-paste"); }
+                        }
                         MenuSeparator { }
                         MenuItem {
                             title: @tr("Select All");
